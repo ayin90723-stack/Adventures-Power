@@ -3,7 +3,7 @@ package com.ayin90723.adventure_power.ability;
 
 /**
  * 不朽装备 — 装备不会消耗耐久。
- * 解锁条件：5 里程碑
+ * 基准里程碑数：5（用于成长曲线，解锁即用）
  * 无成长，解锁即完整。
  */
 public class UndyingGearAbility extends AbstractAbility {

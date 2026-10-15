@@ -50,7 +50,15 @@ public abstract class EntityLivenessMixin {
      * 调用都命中本注入，逐条 INFO 日志实测刷屏（2 分钟战斗 11 万条，占日志 74%）。
      * 按实体按 tick 只记一条（该 tick 的拦截活动粒度，值随 tick 推进自动失效）。
      * 弱 key 防泄漏（实体 GC 即释放）；基准用实体所在维度 gameTime（与实体生命周期
-     * 绑定，跨维度各自独立）；level 为 null（极端时点）时统一落 0 桶退化为首条记录。
+     * 绑定）；level 为 null（极端时点）时统一落 0 桶退化为首条记录。
+     * <p>
+     * [审查修 v1.4.9.8] 原文写作"跨维度各自独立"，与 vanilla 事实相反：1.20.1
+     * <b>全维度共享同一个 gameTime</b>（字节码闭环见 12-verify-mixin.md §3.2：
+     * {@code MinecraftServer.m_129815_} 只取一次 {@code WorldData.m_5996_} 并喂给每个
+     * 维度的 {@code new DerivedLevelData}，而 {@code DerivedLevelData.m_6793_} 是纯委托）。
+     * 本处的写与读都用同一实体自己 {@code level()} 的时钟，故共享或独立都自洽——
+     * 按 tick 去重的<b>语义本身正确，不改代码</b>，仅修正注释以免后续据此推断
+     * "维度时钟独立"（依据 12-verify-mixin.md §P1-2 终裁 + §3.2）。
      */
     private static final java.util.Map<Entity, Long> LAST_LOGGED_TICK =
         java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());

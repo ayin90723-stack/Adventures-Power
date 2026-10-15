@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 不动如山 — 百分比减少受到的击退距离。
- * 解锁条件：3 里程碑
+ * 基准里程碑数：3（用于成长曲线，解锁即用）
  * 成长公式：base + per_milestone × (count - required)
  * 默认范围：30% → 79%
  */

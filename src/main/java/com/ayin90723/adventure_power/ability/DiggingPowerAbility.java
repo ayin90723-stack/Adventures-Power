@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 大地之力 — 提升挖掘速度。
- * 解锁条件：1 里程碑
+ * 基准里程碑数：1（用于成长曲线，解锁即用）
  * 成长公式：base + per_milestone × (count - required)
  * 默认范围：1.3x → 1.75x
  */

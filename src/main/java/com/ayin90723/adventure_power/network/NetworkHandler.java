@@ -159,6 +159,12 @@ public class NetworkHandler {
                 java.util.UUID uuid = player.getUUID();
                 Long last = JUMP_COOLDOWN.get(uuid);
                 if (last != null && now - last < 5) return;
+                // [审查修 v1.4.9.8] 容量兜底（依据 docs/review/v1.4.9.7/13-verify-event.md
+                // 原 #8：本表与 BUFF_TOGGLE_COOLDOWN 缺同文件其余四表都有的 size 兜底）——
+                // 补登出清理之外的第二道防线，六表口径一致
+                if (JUMP_COOLDOWN.size() > 2048) {
+                    JUMP_COOLDOWN.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
+                }
                 JUMP_COOLDOWN.put(uuid, now);
                 DoubleJumpHandler.handleDoubleJump(player);
             });
@@ -198,6 +204,15 @@ public class NetworkHandler {
             runOnServer(ctx, player -> {
                 // 门禁补全：黑名单只对恩赐永驻有意义，需能力启用；effectId 必须是已注册效果，
                 // 否则任意字符串会永久写入 persistentData 撑大 NBT
+                if (!AdventureProgressCapability.isAdventurer(player)
+                    && !AdventureProgressCapability.isFullyUnlocked(player)) return;
+                var progressOpt = AdventureProgressCapability.getAdventureProgress(player);
+                if (progressOpt.isEmpty()) return;
+                if (!AbilityGate.isActive(progressOpt.get(), AbilityIds.PERPETUAL_BLESSING)) return;
+                // [审查修 v1.4.9.8] 限频检查/写入下移到门禁之后（依据
+                // docs/review/v1.4.9.7/13-verify-event.md 原 #8）：原实现 put 位于冒险者/能力
+                // 门禁之前，任何玩家（含从未佩戴饰品的新号）每 5 tick 发一次本包即可在表里
+                // 留下一条记录。移到门禁后，只有真正会执行落库+回包路径的玩家才进表。
                 var server = player.getServer();
                 if (server != null) {
                     // 审查修 P3#2：5 tick 限频（每包 persistentData 读写 + 回包放大）
@@ -205,13 +220,14 @@ public class NetworkHandler {
                     java.util.UUID uuid = player.getUUID();
                     Long last = BUFF_TOGGLE_COOLDOWN.get(uuid);
                     if (last != null && now - last < 5) return;
+                    // 容量兜底：与同文件 TOGGLE_COOLDOWN / SYNC_REQUEST_COOLDOWN /
+                    // SKILL_COOLDOWN / SWITCH_COOLDOWN 四表口径一致（登出清理之外的第二道防线，
+                    // 防会话异常结束导致登出事件未触发时条目累积）
+                    if (BUFF_TOGGLE_COOLDOWN.size() > 2048) {
+                        BUFF_TOGGLE_COOLDOWN.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
+                    }
                     BUFF_TOGGLE_COOLDOWN.put(uuid, now);
                 }
-                if (!AdventureProgressCapability.isAdventurer(player)
-                    && !AdventureProgressCapability.isFullyUnlocked(player)) return;
-                var progressOpt = AdventureProgressCapability.getAdventureProgress(player);
-                if (progressOpt.isEmpty()) return;
-                if (!AbilityGate.isActive(progressOpt.get(), AbilityIds.PERPETUAL_BLESSING)) return;
                 if (net.minecraftforge.registries.ForgeRegistries.MOB_EFFECTS.containsKey(
                         net.minecraft.resources.ResourceLocation.tryParse(msg.effectId))) {
                     BuffExclusionManager.toggleBuffExclusion(player, msg.effectId);

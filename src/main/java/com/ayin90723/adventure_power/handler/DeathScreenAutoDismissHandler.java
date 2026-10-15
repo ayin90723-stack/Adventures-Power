@@ -244,6 +244,13 @@ public class DeathScreenAutoDismissHandler {
         //    不误伤三条件：只在「死亡态 + 画面非空」时记录实例（正常游玩 deathScreenRef 恒 null，零副作用）；
         //    死亡期间（血量 0）绝不关——该显示多久显示多久；只在「同一画面实例 + 玩家已存活」时关，
         //    不会误关背包/面板/玩家自己想打开的界面。
+        //    [审查修 v1.4.9.8] 判据不等的处置结论：**刻意保留原状，不收敛**（依据复核报告
+        //    13-verify-event.md §1 原#3 的 P3 终裁 + Lead 裁定）。记录判据（4 析取）与关闭
+        //    判据（!isDeadOrDying()）确实集合不等，但收窄关闭集会引入新失效形态
+        //    「玩家活着却关不掉死屏」——那正是本段 ③ 要修的事故（v1.4.9.7 实机实测：画面
+        //    残留 → 按键被吞 → 被怪打死）。而收窄想防的"误关"在生产 274 条诊断里零样本、
+        //    需三重前置同时成立且从未被观测到；两者代价不对等（误关 = 再按一下 P 即自愈；
+        //    关不掉 = 无法操作）。按"最小改动、不为一致性收益引入新风险"原则不修。
         if (player != null && mc.screen != null) {
             var dAcc = (LivingEntityFieldsAccessor) player;
             if (player.isRemoved() || player.isDeadOrDying()

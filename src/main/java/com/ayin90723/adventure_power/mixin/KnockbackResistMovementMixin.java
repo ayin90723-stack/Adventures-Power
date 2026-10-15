@@ -46,6 +46,11 @@ public abstract class KnockbackResistMovementMixin {
     /** 回溯判定的坐标差容差 */
     private static final double RESET_EPSILON = 0.001;
 
+    // [审查修 v1.4.9.8] 选择器补描述符：dev 运行时本模组 mixin 配置一旦注册，SRG 名 m_6034_
+    // 会经 mixin.env.remapRefMap 重映射为官方名 setPos，而官方 setPos 有 2 个重载
+    // （setPos(DDD) / setPos(Vec3)）→ 裸名命中错误重载并抛 InvalidInjectionException
+    // （dev 启动 FATAL）。补 (DDD)V 消歧义；生产端 SRG→SRG 直通、描述符与目标方法一致，
+    // 同样正确（SRG 空间内无同名重载，详见 docs/review/v1.4.9.7/02-mixin.md）。
     @Inject(method = "m_6034_", at = @At("HEAD"), cancellable = true)
     private void onSetPos(double x, double y, double z, CallbackInfo ci) {
         if (shouldRejectSetPos((Entity) (Object) this, x, y, z)) {
@@ -53,6 +58,7 @@ public abstract class KnockbackResistMovementMixin {
         }
     }
 
+    // [审查修 v1.4.9.8] 同上：m_146884_ 重映射后亦为官方名 setPos，补描述符消歧义。
     @Inject(method = "m_146884_", at = @At("HEAD"), cancellable = true)
     private void onSetPosVec3(Vec3 pos, CallbackInfo ci) {
         if (shouldRejectSetPos((Entity) (Object) this, pos.x, pos.y, pos.z)) {
@@ -94,6 +100,18 @@ public abstract class KnockbackResistMovementMixin {
      * 正常移动链方法白名单——SRG 名 + 官方名双收录（v1.4.0）：
      * 运行时（生产）栈帧是 SRG 名；dev 环境（runClient）方法名保持官方名，
      * 只收 SRG 名会导致 dev 下正常移动链豁免失效（跑跳/二段跳误 cancel 顿挫）。
+     * 双收录是**跨环境必需**，不是冗余——请勿"清理"成单名。
+     * <p>
+     * [审查修 v1.4.9.8] 失效条件澄清（依据 12-verify-mixin.md 原 #P2-2 终裁「降级 P3 +
+     * 修正弱点①表述」）：9 个 SRG 名经 tsrg 逐条复核**全部正确**
+     * （m_6478_→move / m_7023_→travel / m_8107_→aiStep / m_19890_,m_20248_→absMoveTo /
+     * m_6027_,m_7678_,m_20219_,m_20035_→moveTo）。
+     * 豁免判据是"窗口内**任一**栈帧命中白名单名即放行"，故第三方**中间层包装**不会使其
+     * 失效（原方法帧仍在栈中更深位置）；真正会失效的是第三方**覆写** move/travel/aiStep
+     * 且**不调 super**（替换而非包装），此时原方法帧不在栈上。
+     * 另：窗口固定 12 帧（见 {@code isNormalMovementCaller} 内的 start/limit，原版移动链深度约 3-6 层，余量充足），
+     * 需 >12 层同链包装才可能够不到移动方法；后果是过度 cancel = 位置顿挫
+     * （fail-closed，**不会漏放**防御），无实测实例。
      */
     private static final Set<String> NORMAL_MOVEMENT_METHODS = Set.of(
         // Entity.move

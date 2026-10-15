@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 淬魂之力 — 真实百分比伤害，绕过护甲/抗性。
- * 解锁条件：9 里程碑
+ * 基准里程碑数：9（用于成长曲线，解锁即用）
  * 固定伤害和百分比从配置读取，默认：9→2+1%, 10→4+2%
  */
 public class SoulQuenchAbility extends AbstractAbility {

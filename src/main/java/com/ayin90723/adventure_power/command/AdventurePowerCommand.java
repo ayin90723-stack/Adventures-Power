@@ -211,6 +211,13 @@ public class AdventurePowerCommand {
                 if (dd) progress.toggleAbility(AbilityIds.DEATH_DEFY);
                 DIE_PENDING_RESTORE.put(uuid, new boolean[]{th, rm, dd});
                 SyncUtil.syncCapabilityToPersistent(player, progress);
+                // [审查修 v1.4.9.8] 补客户端同步（依据 docs/review/v1.4.9.7/13-verify-event.md
+                // 原 #7：本条原报告的"登出丢弃即静默失效"被降级为 P2——"保持关闭"是设计内行为
+                // （见上方 onLoggedOut 注释），真实缺口只有"未 syncToClient"这一处：三能力已在
+                // 服务端关闭并落盘，客户端 capability 却停留在旧值，玩家在重新登录前打开 P 面板
+                // 看到的三项仍是"启用"，与 :218-219 承诺的"P 面板可见（已关闭）"不符。此处与
+                // toggle 路径（AbilityTogglePacket 的 syncToClient）口径一致
+                SyncUtil.syncToClient(player);
                 suspended = true;
             }
         }

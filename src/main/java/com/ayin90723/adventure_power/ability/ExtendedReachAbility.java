@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 无形之手 — 增加方块交互距离。
- * 解锁条件：4 里程碑
+ * 基准里程碑数：4（用于成长曲线，解锁即用）
  * 成长公式：base + per_milestone × (count - required)
  * 默认范围：+1.0 → +2.2 格
  */

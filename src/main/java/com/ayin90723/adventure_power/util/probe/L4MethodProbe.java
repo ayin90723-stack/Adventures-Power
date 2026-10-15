@@ -345,6 +345,19 @@ final class L4MethodProbe {
      * 还原尝试（setter 还原 m(reading)；反向 setter 还原 m(maxHealth−reading)=累计原值；
      * 单向锁拒绝则残余朝血量下降方向无害；delta 无法还原扣 ε 无害）。
      * <p>
+     * <b>[审查修 v1.4.9.8] 还原覆盖面更正（原文与实际不符：实际只有"确认后还原"）</b>——
+     * 依据 docs/review/v1.4.9.7/11-verify-engine.md 原 #1（复核终裁 P2）：原实现在 setter/反向
+     * setter 的<b>二次确认失败</b>分支也直接 return 0 不还原。现按形状分类的实证结果分两类：
+     * <ul>
+     *   <li><b>可还原（已补）</b>：setter 与反向 setter 的 tracks==false 分支——形状分类已<b>实证</b>
+     *       参数刻度（血量 / 承伤累计），故 m(reading) / m(maxHealth−reading) 的语义与确认路径同形，
+     *       还原不引入新的语义猜测；这同时消掉"钳位型首针把读数下拉到 ≈ε"这一唯一未被类注释
+     *       「最坏抬升 ≤ ε」承诺覆盖的分支。</li>
+     *   <li><b>不可还原（保持现状，已在下文逐条论证）</b>：无联动分支（参数刻度不明，仅补拒绝日志）、
+     *       delta 分支（调用即不可撤销的状态转移，无参数值能把已扣的量加回）、单位歧义型
+     *       （向未知语义写方法注入巨值的风险 &gt; 残余 ≤ ε）。</li>
+     * </ul>
+     * <p>
      * 探针统一 m(ε) 的原因（v1.4.2 实测）：set 前缀特例传 m(reading−ε) 对反向承伤 setter
      * 是参数语义错位（血量值被当累计值写入=近乎致死扰动），且无法还原；m(ε) 下最坏抬升
      * 钳死在 ε（不变量③形式化不变），三态均在 ε 小扰动下可判。
@@ -363,6 +376,13 @@ final class L4MethodProbe {
             m.invoke(owner, invokerArgs(m, target, eps));
             float after = target.getHealth();
             if (Math.abs(after - before) < ProbeScales.verifyThreshold(eps)) {
+                // [审查修 v1.4.9.8] 依据 docs/review/v1.4.9.7/11-verify-engine.md 原 #1 建议动作②
+                //（复核原文："真正确定可改进的是可观测性——拒绝路径零日志"）：本分支无可还原因
+                //（无联动 = 参数刻度不明，见 delta 分支块内的不可逆性论证），补一条拒绝日志把静默
+                // 副作用变为可观测——排查"某字段被写成 1.0"时可直接看到是哪个方法被探针碰过。
+                // DebugLog.probe 自带总开关 + 调用方子开关门禁（默认零开销，与库内其他探针日志同口径）。
+                DebugLog.probe("[L4] 探针无联动拒绝 {}#{}（入参 ε={}，读数 {} → {}）——副作用已明示接受",
+                    m.getDeclaringClass().getSimpleName(), m.getName(), eps, before, after);
                 return 0; // 无联动 → 拒绝（黑名单已滤 heal，残余副作用风险明示接受）
             }
             float driftTol = ProbeScales.driftTolerance(eps);
@@ -376,10 +396,22 @@ final class L4MethodProbe {
                 float after2 = target.getHealth();
                 boolean tracks = Math.abs(after2 - secondArg) <= confirmTol;
                 if (tracks) {
-                    // 还原只在确认后执行（拒绝路径不追加调用——delta 误入时还原=额外扣血，子代理审查修）
+                    // 确认路径的还原（子代理审查修：本调用只在 tracks 确认后执行，避免 delta 误入时
+                    // "还原=额外扣血"；下方 tracks==false 分支的还原是 [审查修 v1.4.9.8] 新增，
+                    // 其可还原性由"形状已实证为血量刻度"支撑，两处语义同形）
                     m.invoke(owner, invokerArgs(m, target, reading));
                     return 1;
                 }
+                // [审查修 v1.4.9.8] 依据 docs/review/v1.4.9.7/11-verify-engine.md 原 #1（复核终裁 P2，
+                // 建议动作①「tracks==false 分支补一次 m(reading) 还原尝试，与 attack 的写后验证同姿态」）。
+                // <b>可逆性论证（本分支可还原，判定依据是实证而非猜测）</b>：能走到这里说明
+                // |after − ε| ≤ driftTol 已通过——即 m(ε) 确实把<b>血量</b>写到了 ≈ε，参数语义 = 血量刻度
+                // 已被形状分类<b>实证</b>（不是"参数语义不明"）。故 m(reading) 与上方确认路径
+                //（tracks==true 分支）的还原调用完全同形：语义正确、不引入新语义猜测。
+                // 最坏情况是目标本就把参数钳到自己的自定义上限（这正是 tracks==false 的成因），
+                // 那也只是回到"目标自身规则下的 reading 处"，不会比"血量停在 ε"更糟；
+                // 且第二针 secondArg=after+ε 的痕迹由本次还原一并覆盖（setter 语义下末次调用决定状态）。
+                m.invoke(owner, invokerArgs(m, target, reading));
                 return 0;
             }
             // 反向分支前置反向地板闸（子代理审查修）：满血/近满血时 reading≈maxHealth，
@@ -404,13 +436,29 @@ final class L4MethodProbe {
                     m.invoke(owner, invokerArgs(m, target, maxHealth - reading));
                     return 3;
                 }
+                // [审查修 v1.4.9.8] 依据 11-verify-engine.md 原 #1 建议动作①（反向分支同款）。
+                // <b>可逆性论证</b>：反向地板闸 + |after − (maxHealth − ε)| ≤ driftTol 已通过 =
+                // "参数 = 承伤累计值、血量 = maxHealth − 累计"被形状分类<b>实证</b>，故
+                // m(maxHealth − reading)（累计原值）与上方确认路径的还原调用完全同形。
+                // 覆盖首针 m(ε) 与第二针 (maxHealth−after)+ε 两次写入的痕迹。
+                m.invoke(owner, invokerArgs(m, target, maxHealth - reading));
                 return 0;
             }
             if (Math.abs(after - (reading - eps)) <= driftTol) {
                 // delta 形状：攻击= m(伤害量)；无法还原，残余 -eps 无害
+                // [审查修 v1.4.9.8] <b>本分支（及紧随其后的"单位歧义型"return 0 与方法级 catch）保持
+                // 不还原——不可逆性论证</b>：
+                //  · delta：参数语义是"扣减量"，调用即产生<b>不可撤销的状态转移</b>，无参数值能把
+                //    "已扣掉的 ε" 加回去（传 -ε 是另一种语义猜测，可能触发对面的加血/护盾逻辑）；
+                //  · 单位歧义型（本块下方 return 0）：连参数刻度都未定（|after−ε| 与 |after−(reading−ε)|
+                //    均不匹配），盲目传 reading / maxHealth−reading 等于向未知语义的写方法注入巨值，
+                //    风险远大于现状（残余 ≤ ε，朝血量下降方向）；
+                //  · 方法级 catch(Exception)：调用本身抛异常，方法未产生可观测的语义状态，无可还原对象。
+                // 三者残余上界均为 ε（模组实体类数值 setter 被写 1.0，复核已确认为有界），
+                // 属类注释「明示接受的残余风险」，不补还原。
                 return 2;
             }
-            return 0; // 都不匹配（单位歧义型等）→ 拒绝
+            return 0; // 都不匹配（单位歧义型等）→ 拒绝（残余副作用已明示接受，见上方不可逆性论证）
         } catch (Exception e) {
             return 0;
         }

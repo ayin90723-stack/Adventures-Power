@@ -2,6 +2,7 @@ package com.ayin90723.adventure_power.util;
 
 import com.ayin90723.adventure_power.ability.Ability;
 import com.ayin90723.adventure_power.ability.AbilityRegistry;
+import com.ayin90723.adventure_power.ability.ResilienceAbility;
 import com.ayin90723.adventure_power.capability.AdventureProgressCapability;
 import com.ayin90723.adventure_power.capability.IAdventureProgress;
 import com.ayin90723.adventure_power.config.ModConfig;
@@ -76,14 +77,46 @@ public final class AbilityGate {
     }
 
     /**
-     * 取能力当前数值（能力未注册返回 empty）。
+     * 取能力<b>基础</b>数值（能力未注册返回 empty）。
      * 与「{@code Ability ability = AbilityRegistry.get(id); if (ability == null) return;}」样板
      * 完全等价——empty 即「不处理」。
+     * <p>
+     * 只走 {@link Ability#value(int)} 接口口径，<b>不含</b>个别能力在接口外追加的觉醒增量
+     * （如受击坚韧的 +6 层）。需要「实战生效值」请用 {@link #awakenedAwareValue}。
+     * 面板「当前数值」行刻意显示基础值（觉醒增量由「【觉醒效果】」行单独呈现，
+     * 见 ui/AdventureMainScreen 的 buildValueText + awakened 行分工），故该路径保持调本方法。
      */
     public static Optional<Float> value(IAdventureProgress progress, String abilityId) {
         Ability ability = AbilityRegistry.get(abilityId);
         if (ability == null) return Optional.empty();
         return Optional.of(ability.value(effectiveCount(progress, abilityId)));
+    }
+
+    /**
+     * 觉醒感知取值 —— 接口外觉醒增量的<b>唯一收口点</b>。
+     * <p>
+     * [审查修 v1.4.9.8] 依据 docs/review/v1.4.9.7/13-verify-event.md 原 #10：受击坚韧的
+     * 觉醒加成过去是 {@code ResilienceAbility#value(int, boolean)} 这一<b>接口外重载</b>
+     * （全仓唯一一处），只有调用点自己 {@code instanceof} 强转才取得到——新增任何按接口
+     * 取值的调用点都会静默漏掉觉醒增量（架构脆弱，无编译期提示）。现把 instanceof 收口到
+     * 本方法内：调用点只需「要实战生效值 → 本方法；要基础展示值 → {@link #value}」。
+     * <p>
+     * <b>数值语义不变</b>：fullyUnlocked 且能力提供觉醒感知重载时返回含增量值
+     * （受击坚韧默认 12 档上限 + 6 觉醒 = 18），其余情况等价 {@link #value}。
+     * 未觉醒时 {@code value(count, false)} 与 {@code value(count)} 逐值相同，故两条路径无缝。
+     * <p>
+     * 新增能力若也要在接口外追加觉醒增量，应在自己的类里提供同款
+     * {@code value(int, boolean)} 重载并在此登记——不要在各 handler 里重新 instanceof。
+     */
+    public static Optional<Float> awakenedAwareValue(IAdventureProgress progress, String abilityId) {
+        Ability ability = AbilityRegistry.get(abilityId);
+        if (ability == null) return Optional.empty();
+        int count = effectiveCount(progress, abilityId);
+        boolean awakened = progress.isFullyUnlocked();
+        if (ability instanceof ResilienceAbility ra) {
+            return Optional.of(ra.value(count, awakened));
+        }
+        return Optional.of(ability.value(count));
     }
 
     /**

@@ -14,9 +14,19 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 禁疗之触 —— 三层拦截：源头改写 + 低点跟踪 + tick 末钳制。
  * <p>
  * <b>源头层 ({@code setHealth} HEAD)</b>：禁疗期间，若外部把血量往<b>高</b>写
- * （回血请求），立即用 {@link HealthUtil#setHealthLikeAny} 压回低点并 cancel
- * 原调用——真血字段和原版槽都不会被写高，血条不动。仿 Jerotes 泽林变体
- * "灾害凝视"的 {@code setHealth} 空实现（外部改血直接作废）精神。
+ * （回血请求），<b>先 cancel 原调用</b>（请求不落地）；压回低点分两条路：
+ * 对 Boss 走 {@link BloodWriteEngine#execute}（磨血语义写低点，见 {@code onSetHealthHead} 内的
+ * 引擎调用），对<b>玩家</b>（{@code healing_block_pvp_enabled=true} 后可达）<b>纯拒绝即止、
+ * 不进引擎</b>——玩家是标准数据通道，压回交钳制层（tick TAIL + {@code ServerTickEnd}
+ * 双层兜底），见 {@code onSetHealthHead} 的玩家分支。仿 Jerotes 泽林变体"灾害凝视"的 {@code setHealth} 空实现
+ * （外部改血直接作废）精神。
+ * <p>
+ * [审查修 v1.4.9.8] 本段原称"立即用 setHealthLikeAny 压回低点并 cancel 原调用——
+ * 真血字段和原版槽都不会被写高，血条不动"，只描述了 Boss 路径、未反映 v1.4.9.5
+ * 新增的玩家分支（依据 12-verify-mixin.md §P1-4 终裁：类 javadoc 过期，权威文档
+ * docs/能力详解.md:525 已记"对玩家纯拒绝即止不进引擎"，故此处按文档对齐）。
+ * 默认配置下（healing_block_pvp_enabled=false + CombatAbilityHandler 早退）玩家分支
+ * 不可达，本次只修注释、不动逻辑。
  * <p>
  * <b>跟踪层 ({@code setHealth} RETURN)</b>：记录每次合法血量下降后的新低点，
  * 只要实体走 {@code LivingEntity.setHealth()} 路径就会同步追踪值。
@@ -48,8 +58,11 @@ public class HealingBlockMixin {
         if (tracked == null) {
             return;
         }
-        // 回血请求（写高）：源头掐断 —— 真血压回低点 + cancel 原调用，
-        // 原版槽/自写字段都不会被写高，客户端血条纹丝不动
+        // 回血请求（写高）：源头掐断 —— 先 cancel 原调用（请求不落地），
+        // 压回低点分两条路（Boss 走引擎 / 玩家纯拒绝，见下）
+        // [审查修 v1.4.9.8] 本行原称"真血压回低点 + cancel 原调用，原版槽/自写字段都不会被
+        // 写高，客户端血条纹丝不动"——该承诺只对 Boss 路径成立；玩家分支仅 cancel 不压回
+        // （压回由 tick TAIL 钳制层兜底），与类 javadoc 同批修正，依据 12-verify-mixin.md §P1-4。
         if (health > tracked) {
             DebugLog.healingBlock("[禁疗] setHealth HEAD 拦截回血: {} -> 低点 {}（原请求 {}）",
                 self, tracked, health);

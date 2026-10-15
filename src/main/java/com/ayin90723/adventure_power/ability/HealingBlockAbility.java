@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 禁疗之触 — 攻击禁止目标回血。
- * 解锁条件：7 里程碑
+ * 基准里程碑数：7（用于成长曲线，解锁即用）
  * 成长公式：base + per_milestone × (count - required)（秒）
  * 默认范围：3s → 6s
  */

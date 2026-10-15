@@ -3,7 +3,6 @@ package com.ayin90723.adventure_power.handler;
 import com.ayin90723.adventure_power.config.ModConfig;
 import com.ayin90723.adventure_power.util.AbilityIds;
 import com.ayin90723.adventure_power.AdventurePower;
-import com.ayin90723.adventure_power.ability.ResilienceAbility;
 import com.ayin90723.adventure_power.ability.AbilityRegistry;
 import com.ayin90723.adventure_power.capability.AdventureProgressCapability;
 import com.ayin90723.adventure_power.capability.IAdventureProgress;
@@ -757,13 +756,14 @@ public class PlayerStateHandler {
             }
 
             // 叠层（上限由能力里程碑配置决定，觉醒 +6）
-            // 判空 + instanceof：与 CombatAbilityHandler 淬魂的标准模式一致，
-            // 避免注册表/数据包异常时此处成为全模组唯一 NPE/CCE 路径
-            int maxStacks = 0;
-            var resilienceAbility = AbilityRegistry.get(AbilityIds.RESILIENCE);
-            if (resilienceAbility instanceof ResilienceAbility ra) {
-                maxStacks = (int) ra.value(AbilityGate.effectiveCount(progress, AbilityIds.RESILIENCE), progress.isFullyUnlocked());
-            }
+            // [审查修 v1.4.9.8] 觉醒增量收口到 AbilityGate.awakenedAwareValue（依据
+            // docs/review/v1.4.9.7/13-verify-event.md 原 #10：原先此处是全仓唯一一处
+            // instanceof 强转取 ResilienceAbility.value(int,boolean)，新增调用点会静默漏掉
+            // 觉醒增量）。数值语义不变：awakenedAwareValue 内部做同一判定并传入同一
+            // isFullyUnlocked()，觉醒时仍为档位上限 + AWAKEN_RESILIENCE_BONUS_STACKS。
+            // 能力未注册时 empty → orElse(0)，与原 int maxStacks = 0 空转语义一致
+            int maxStacks = AbilityGate
+                .awakenedAwareValue(progress, AbilityIds.RESILIENCE).orElse(0.0F).intValue();
             if (stacks < maxStacks) {
                 progress.setResilienceStacks(stacks + 1);
             }

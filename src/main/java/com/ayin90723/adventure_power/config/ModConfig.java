@@ -609,8 +609,14 @@ public class ModConfig {
         BUILDER.push("改血引擎");
         QUENCH_ENGINE_ENABLED = BUILDER.comment("五层改血引擎开关（关闭=退回 v1.4.1 三级直写链；引擎含 L1 通用setter/L2 对象图插针/L3 类静态容器/封存补探与 per-class 负缓存）")
             .define("quench_engine_enabled", true);
-        QUENCH_PROBE_EPS_BASE = BUILDER.comment("探针步长基数 ε（量纲缩放下限：ε=max(基数, ulp(读数)×4)；高血量 Boss 的 ulp 地板会自动放大，无需调高）")
-            .defineInRange("quench_probe_eps_base", 1.0, 0.1, 100.0);
+        // [审查修 v1.4.9.8] 依据 docs/review/v1.4.9.7/11-verify-engine.md 原 #3（复核终裁成立，P2）：
+        // 下限原为 0.1，与派生阈值地板（verifyThreshold≥0.5、driftTolerance≥1.0）不自洽 —— ε<0.5 时
+        // 一切探针位移都低于验证门槛，「变化+指向」双判据恒不成立，L1 门禁/L2/L3/L4/L5/多存储清盾
+        // 全线静默失效（docs/quench-upgrade-proposal.md:96 把该模式判为「v4 双重错误」并把 ε 地板
+        // 定为 1.0）。此处下限 0.1 → 1.0 与规范文档及 ProbeScales.EPS_FLOOR 对齐（Forge 加载期即
+        // 纠正越界值并告警，代码侧另有 epsilon 内钳制作第二道保证）。
+        QUENCH_PROBE_EPS_BASE = BUILDER.comment("探针步长基数 ε（量纲缩放下限：ε=max(1.0, 基数, ulp(读数)×4)；高血量 Boss 的 ulp 地板会自动放大，无需调高。不可低于 1.0——低于验证门槛 0.5 会让全部探针判不出联动，L1~L5 与清盾全线静默失效）")
+            .defineInRange("quench_probe_eps_base", 1.0, 1.0, 100.0);
         QUENCH_REPROBE_RATIO = BUILDER.comment("读数漂移重探阈值（读数较负缓存记录时刻漂移超过 最大生命×该比例 时失效重探；过大=重探滞后，过小=频繁重扫）")
             .defineInRange("quench_reprobe_ratio", 0.01, 0.001, 0.2);
         QUENCH_LAYER3_ENABLED = BUILDER.comment("L3 类静态容器层开关（扫描目标类静态 Map 缓存型血量存储，如 GraeMod UomWither；关闭=L2 失败后直接进 L4）")

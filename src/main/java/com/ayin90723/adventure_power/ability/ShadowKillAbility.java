@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 影杀 — 影子血量系统，归零时饱和式斩杀。
- * 解锁条件：10 里程碑
+ * 基准里程碑数：10（用于成长曲线，解锁即用）
  * 数值从配置读取，默认：固伤 4，HP 比例 4%
  */
 public class ShadowKillAbility extends AbstractAbility {

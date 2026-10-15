@@ -53,7 +53,12 @@ public class ContainerAuditHandler {
     /** 重建失败退避时长（tick）。 */
     private static final long BACKOFF_TICKS = 200L;
 
-    /** 周期计数器（ServerTick END 每跳 +1；独立计数而非 gameTime 取模——interval 配置热变更无跳变）。 */
+    /** 周期计数器（ServerTick END 每跳 +1；`++tickCounter % interval == 0` 时执行一轮）。
+     *  [审查修 v1.4.9.8] 注释更正（依据复核报告 13-verify-event.md §1 原#4）：原注释称
+     *  "独立计数而非 gameTime 取模——interval 配置热变更无跳变"，但取模式在 interval
+     *  变化时同样会换相位（counter=19、interval 20→40 需再等 20 tick 才命中；反向
+     *  20→10 可能连续命中两轮）。真正无跳变需"距上次执行 ≥ interval"的自增量语义，
+     *  但那会引入新状态与边界、收益不足（复核建议：只改注释）。相位偏移一轮无正确性影响。 */
     private static long tickCounter = 0L;
 
     /** 换维度冷却表：uuid → 冷却截止 gameTime。 */
@@ -139,6 +144,16 @@ public class ContainerAuditHandler {
                 .adventure_power$getRemovalReason();
         if (gateReason == net.minecraft.world.entity.Entity.RemovalReason.UNLOADED_WITH_PLAYER
             || gateReason == net.minecraft.world.entity.Entity.RemovalReason.CHANGED_DIMENSION) {
+            // [审查修 v1.4.9.8] 告警标记清理（依据复核报告 13-verify-event.md §1 原#2，成立 P2-3）：
+            // 本分支原先是惟一的 return 出口未清 WARNED / REBUILD_OFF_WARNED——其余四个出口
+            // （全健康分支 / 一级轻修复 / 重建开关已开 / onLoggedOut）都成对清理。
+            // 后果：该分支执行后若容器确实缺失，下方 WARNED.put 返回非 null → 首条 WARN 被吞，
+            // 只剩需要 A2 具体证据的「攻击签名持续」分支 → 「容器缺失 + 无 removalReason 证据」
+            // 完全静默（本审计链的产出即告警，静默等于防线失效无日志）。
+            // 复核建议原文：把两个 remove 提到该分支之前。此处就地清理，语义等价且最小改动。
+            // 不产生误重建（gateOk 是独立门禁 ContainerRebuilder:90-107），无数据面影响。
+            WARNED.remove(uuid);
+            REBUILD_OFF_WARNED.remove(uuid);
             return;
         }
 

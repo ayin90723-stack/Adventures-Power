@@ -50,6 +50,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class RejectHealthManipDataMixin {
 
     /** 2 参 set：{@code set(EntityDataAccessor<T>, T)} */
+    // [审查修 v1.4.9.8] 选择器补描述符：两个 set 的 SRG 名经 dev 的 mixin.env.remapRefMap
+    // 重映射后**同为官方名 set**，裸名会把 2 参回调落到 3 参重载上 → Invalid descriptor
+    // （dev 启动 FATAL）。补完整描述符消歧义。生产端 SRG→SRG 直通、描述符与目标方法一致
+    // （且 2 参 m_135381_ 字节码完全委托 3 参 m_276349_，两条注入都保留）。
     @Inject(method = "m_135381_", at = @At("HEAD"), cancellable = true)
     private <T> void rejectDirectHealthWrite(EntityDataAccessor<T> key, T value, CallbackInfo ci) {
         if (shouldReject(key, value)) {
@@ -58,6 +62,7 @@ public abstract class RejectHealthManipDataMixin {
     }
 
     /** 3 参强制 set：{@code set(EntityDataAccessor<T>, T, boolean force)}（服务端直调可绕过 2 参版） */
+    // [审查修 v1.4.9.8] 同上：补描述符（3 参强制版，回调多一个 boolean）。
     @Inject(method = "m_276349_", at = @At("HEAD"), cancellable = true)
     private <T> void rejectDirectHealthWriteForce(EntityDataAccessor<T> key, T value, boolean force, CallbackInfo ci) {
         if (shouldReject(key, value)) {

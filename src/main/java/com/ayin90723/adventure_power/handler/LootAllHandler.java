@@ -97,8 +97,13 @@ public class LootAllHandler {
             .create(LootContextParamSets.ENTITY);
 
         // 觉醒判定：fullyUnlocked + 配置开启取最大 -> AWAKEN 标志 + 觉醒份数
-        boolean awakened = progress.isFullyUnlocked() && ModConfig.LOOT_ALL_AWAKENED_MAX_COUNT.get();
-        int copies = awakened ? ModConfig.LOOT_ALL_AWAKENED_COPIES.get() : ModConfig.LOOT_ALL_COPIES.get();
+        // [审查修 v1.4.9.8] 变量名更正（依据复核报告 13-verify-event.md §1 原#5）：
+        // LOOT_ALL_AWAKENED_MAX_COUNT 是 BooleanValue「觉醒时每样取掉落表最大数量」开关
+        // （配对 LootContextBuilderMixin 的 AWAKEN 标志），原名 awakened 与紧邻的
+        // LOOT_ALL_AWAKENED_COPIES（真正的觉醒份数）并排时极易误读为"觉醒份数开关"。
+        // 纯命名，无行为变化。
+        boolean takeMaxCount = progress.isFullyUnlocked() && ModConfig.LOOT_ALL_AWAKENED_MAX_COUNT.get();
+        int copies = takeMaxCount ? ModConfig.LOOT_ALL_AWAKENED_COPIES.get() : ModConfig.LOOT_ALL_COPIES.get();
         if (copies <= 0) return;
 
         // 额外滚取：标志位驱动 Mixin 绕过条件 + 遍历 entries + 觉醒取最大
@@ -111,7 +116,7 @@ public class LootAllHandler {
         int maxItems = ModConfig.LOOT_ALL_MAX_ITEMS.get();
         int generated = 0;
         BYPASS.set(prevBypass + 1);
-        AWAKEN.set(prevAwaken + (awakened ? 1 : 0));
+        AWAKEN.set(prevAwaken + (takeMaxCount ? 1 : 0));
         try {
             lootLoop:
             for (int i = 0; i < copies; i++) {
@@ -140,8 +145,15 @@ public class LootAllHandler {
     /**
      * 满载而归额外掉落过滤（v1.3.7）：黑名单 / 唱片 / 头颅，三项独立配置。
      * <p>
-     * 仅过滤额外掉落，原版掉落流程不受影响。三个开关默认关闭（不过滤），
-     * 保持与旧版本完全一致的行为——需要过滤的玩家自行开启。
+     * 仅过滤额外掉落，原版掉落流程不受影响。
+     * <p>
+     * [审查修 v1.4.9.8] 措辞更正（依据复核报告 13-verify-event.md §1 原#11）：原表述
+     * "三个开关默认关闭（不过滤）"与 config/ModConfig.java 中**正向键名 + 默认 true** 的
+     * 定义相反（键名 loot_all_drop_music_discs / loot_all_drop_skulls 的注释是"是否允许……掉落"）。
+     * 准确表述：三项过滤默认均不生效——黑名单为空，loot_all_drop_music_discs /
+     * loot_all_drop_skulls 默认 true（允许掉落），故与旧版本行为完全一致。需要过滤的
+     * 玩家自行开启（把对应键设为 false / 往黑名单填物品 ID）。下方 {@code isFiltered}
+     * 的消费方向（{@code !get()} 取反后过滤）与默认 true 一致，行为本无问题，纯文档修正。
      * <ul>
      *   <li>黑名单：物品注册 ID 列表（`loot_all_blacklist`，如 "minecraft:player_head"）</li>
      *   <li>唱片：`loot_all_drop_music_discs`（false = 过滤所有 {@link RecordItem}，含模组唱片）</li>

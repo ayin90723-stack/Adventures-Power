@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 灵巧 - 概率完全闪避伤害。
- * 解锁条件：1 里程碑
+ * 基准里程碑数：1（用于成长曲线，解锁即用）
  * 成长公式：base + per_milestone × (count - required)
  * 默认范围：10% -> 73%
  */

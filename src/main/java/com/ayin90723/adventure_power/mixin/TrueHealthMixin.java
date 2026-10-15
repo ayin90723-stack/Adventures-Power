@@ -562,6 +562,22 @@ public abstract class TrueHealthMixin {
         }
 
         // ③ 死亡状态否决：isDeadOrDying 被 ASM 绕过
+        // [审查修 v1.4.9.8] 门禁评估结论：**不加 isHealBlockedByDeath 门禁**
+        // 依据 13-verify-event.md §3 N-1（该点被列为"若补门禁应三点一起评估"）+ 本轮独立论证：
+        //   (1) 正常情形下本分支**不可达（条件自否定）**：player.isDeadOrDying() 走
+        //       invokevirtual LivingEntity.m_21224_（javap 实证 Player/ServerPlayer 均不覆写
+        //       该方法），而本类 :304 对该方法已有 HEAD 注入——backup>0 时恒 setReturnValue(false)。
+        //       :513 与本分支 :307 用的是同一个 gatedProgress、同一 ProgressCache per-tick 缓存
+        //       （同 tick 同 progress 对象），故自检跑到此处 ⟹ :304 门禁同样通过 ⟹
+        //       isDeadOrDying() 恒 false ⟹ 与 backup>0.0F 的合取恒假。
+        //       生产日志佐证：全库零条"自检：isDeadOrDying=true"（13-verify-event.md:310）。
+        //   (2) 唯一可达场景 = :304 本身被第三方 ASM/Mixin 替换（本分支的存在理由），
+        //       此时 backup>0 语义正是"玩家应当存活"，repairHealth(backup) 是真血能力的核心
+        //       承诺；补 isHealBlockedByDeath 会与 :108 读取层（同样返回 backup）口径打架、
+        //       使该兜底在唯一可达场景下失效——收益为 0、代价为非零（同 13-verify-event.md
+        //       §原 #1(e) 对 DeathDefyMixin.onTickTailClamp 末尾 setHealthDirect 的结论）。
+        //   结论：本点与其重生门禁消费者（PlayerListRespawnGateMixin / TrueHealthServerPlayerMixin）
+        //   构成自洽闭环，已评估、不动代码。
         if (player.isDeadOrDying() && backup > 0.0F) {
             if (debugLog()) {
                 DebugLog.trueHealth("[MME-TrueHealth] 存活性自检：isDeadOrDying=true！" +

@@ -55,12 +55,24 @@ public class AdventureProgress implements IAdventureProgress {
     private volatile Set<String> enabledAbilityCache = new HashSet<>();
 
     /**
-     * MilestoneRegistry.getAll() 返回列表的 identityHashCode 快照。
+     * MilestoneRegistry.getVersion() 的快照。
      * 用于在 isAbilityEnabled() 中检测 /reload 热更新导致的注册表变更，
      * 若不一致则触发惰性重建，保证缓存不因数据包重载而变脏。
      * v1.4.0：volatile（与 enabledAbilityCache 重建成对，渲染线程可见性）。
+     * <p>
+     * [审查修 v1.4.9.8] 原为 {@code System.identityHashCode(MilestoneRegistry.getAll())}，
+     * 改为 {@code MilestoneRegistry.getVersion()}（依据 docs/review/v1.4.9.7/13-verify-event.md
+     * 原 #6：同仓 SyncUtil 已用 getVersion()，两处检测口径统一）。语义等价且更严：
+     * {@code MilestoneRegistry.applyMilestones()}（:347 赋值列表 / :374 version++）与
+     * {@code clear()}（:425 / :432）里 version 与列表赋值严格成对，每次列表替换必递增，
+     * 故"版本变了"覆盖"列表对象身份变了"的全部情形（clear() 用 List.of() 单例、
+     * 列表身份可能不变的场景原实现漏检）。
+     * <p>
+     * <b>初值必须为 -1</b>（不是 0）：MilestoneRegistry.version 初值即 0，若本字段也从 0 起，
+     * 「首次查询」会被误判为"版本未变"而跳过重建，enabledAbilityCache 停在初始空集合 →
+     * isAbilityEnabled 对一切能力返回 false。定位为 -1 保证首次必重建（version 单调不减）。
      */
-    private volatile int cachedRegistryHash;
+    private volatile int cachedRegistryVersion = -1;
     /**
      * 已解锁且仍存在于注册表的里程碑数（rebuildAbilityCache 维护）。
      * 数据包 /reload 删除里程碑后，死 ID 不计入，避免成长公式计数虚高。
@@ -153,7 +165,8 @@ public class AdventureProgress implements IAdventureProgress {
     /**
      * 重建能力可用性缓存，从当前已解锁里程碑中收集所有可用能力 ID。
      * fullyUnlocked 时取所有里程碑的 abilities，否则只取已解锁的。
-     * 同时记录 MilestoneRegistry 列表的 identityHashCode，用于 /reload 检测。
+     * 同时记录 MilestoneRegistry 的版本号（[审查修 v1.4.9.8] 原为 identityHashCode），
+     * 用于 /reload 检测。
      * <p>
      * 幂等 —— 调用时机：unlockMilestone / activateFullyUnlocked / deserializeNBT 末尾，
      * 以及 isAbilityEnabled 检测到注册表版本变更时的惰性重建。
@@ -162,7 +175,7 @@ public class AdventureProgress implements IAdventureProgress {
         // 整体替换式重建（v1.4.0）：先构建局部集合再整体赋值——clear+addAll 的
         // 中间态会让并发读（渲染线程 contains）看到空/半状态
         Set<String> rebuilt = new HashSet<>();
-        cachedRegistryHash = System.identityHashCode(MilestoneRegistry.getAll());
+        cachedRegistryVersion = MilestoneRegistry.getVersion();
         int valid = 0;
         if (fullyUnlocked) {
             for (Milestone m : MilestoneRegistry.getAll()) {
@@ -196,7 +209,7 @@ public class AdventureProgress implements IAdventureProgress {
         // 均已同步置 null 缓存，语义等价
         if (getDisabledAbilities().contains(id)) return false;
         if (AbilityRegistry.get(id) == null) return false;
-        if (cachedRegistryHash != System.identityHashCode(MilestoneRegistry.getAll())) {
+        if (cachedRegistryVersion != MilestoneRegistry.getVersion()) {
             rebuildAbilityCache();
         }
         // 指令后门解锁的被禁用能力不依赖里程碑缓存
@@ -206,7 +219,7 @@ public class AdventureProgress implements IAdventureProgress {
     /** 该能力是否属于某已解锁里程碑（仅里程碑归属，不检查手动开关）。复用 enabledAbilityCache O(1) 查询。 */
     @Override
     public boolean isAbilityUnlocked(String id) {
-        if (cachedRegistryHash != System.identityHashCode(MilestoneRegistry.getAll())) {
+        if (cachedRegistryVersion != MilestoneRegistry.getVersion()) {
             rebuildAbilityCache();
         }
         return enabledAbilityCache.contains(id) || commandGrantedAt.containsKey(id);

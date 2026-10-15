@@ -111,12 +111,20 @@ public abstract class PlayerListRespawnGateMixin {
             REJECT_SEEN.entrySet().removeIf(e -> now - e.getValue() > 12_000L);
             // 审查修 P2-1 提示：caps 失效盲窗内发生"合法致命伤"的极端组合下（读层/数据层
             // 门禁同时失明导致 backup 未同步归 0、死亡成立、本门禁拒绝重生），玩家会滞留
-            // 死亡画面——其自动出口依赖容器审计链（≤20 tick 把"应活"玩家复活，死屏自愈
-            // 关闭）；审计关闭（container_audit_enabled=false）时无自动出口，仅剩返回标题
-            // 断线。此处提示管理员该前置条件（含血量直读 ≤0 的死亡态残留信号）
+            // 死亡画面。出口分两侧：
+            //   服务端侧 —— 容器审计链（≤20 tick 把"应活"玩家复活）；审计关闭
+            //     （container_audit_enabled=false）时这一侧无出口，仅剩返回标题断线。
+            //   客户端侧 —— v1.4.9.7 起 DeathScreenAutoDismissHandler ③ 段另有独立关屏
+            //     路径（画面实例与死亡态记录相同且玩家已存活即 setScreen(null)），
+            //     该路径只管画面、不解决服务端实体态。
+            // [审查修 v1.4.9.8] 本段与下方 WARN 原称"滞留死屏的**唯一**自动出口是容器审计链"，
+            // 已被 v1.4.9.7 新增的 ③ 段取代（依据 15-verify-crosscut-lead.md 原#7 终裁
+            // 「成立（P2），纯文案一致性」+ 05-crosscut.md:388-407）。改为两侧出口口径。
+            // 提示管理员该前置条件（含血量直读 ≤0 的死亡态残留信号）
             if (com.ayin90723.adventure_power.util.HealthUtil.getHealthDirect(player) <= 0.0F) {
                 LOGGER.warn("[重生门禁] {} 拒绝重生但玩家血量直读 ≤0（caps 失效盲窗内的合法死亡？"
-                    + "）——滞留死屏的唯一自动出口是容器审计链（container_audit_enabled 须为 true）",
+                    + "）——服务端侧出口是容器审计链（container_audit_enabled 须为 true）；"
+                    + "客户端侧 v1.4.9.7 起另有独立关屏路径（仅画面，不解决服务端实体态）",
                     player.getGameProfile().getName());
             }
             cir.setReturnValue(player);

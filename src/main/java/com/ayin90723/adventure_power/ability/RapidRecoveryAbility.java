@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 休养生息 — 脱战后直写 SynchedEntityData 回血 + 恢复饱食度。
- * 解锁条件：2 里程碑
+ * 基准里程碑数：2（用于成长曲线，解锁即用）
  * 成长公式：amplifier = base + step × ((count - required) / 2)
  * 默认：里程碑2=1HP/3s, 4=2HP/3s, 10=5HP/3s
  * <p>

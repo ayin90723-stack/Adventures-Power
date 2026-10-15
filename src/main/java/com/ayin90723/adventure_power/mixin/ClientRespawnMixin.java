@@ -27,6 +27,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 收尾条件（防御误伤）：仅在死亡画面开启或客户端死态残留（dead/deathTime/DYING
  * 任一）时执行——正常游戏里任何 mod 调 m_7583_ 均无副作用。
  */
+// [审查修 v1.4.9.8] dist 隔离说明（依据 12-verify-mixin.md 原 #P2-4 终裁「成立」）：本类
+// 的客户端隔离**由 mixins.adventure_power.json 的 "client" 数组提供**（服务端不会加载该段，
+// 已由 mixins.adventure_power.json:47-49 + 全目录 grep 双重确认）。@OnlyIn(Dist.CLIENT) 在此是额外标注、
+// 对隔离不起决定作用，保留（成本为零）。请维护者以 "client" 数组为准——新增客户端 Mixin
+// 必须同样列进该数组，不要依赖 @OnlyIn。
+// 注：@OnlyIn 对 mixin 配置内类是否剥离未经独立证实（12-verify-mixin.md §3.4），故不作断言。
 @OnlyIn(Dist.CLIENT)
 @Mixin(LocalPlayer.class)
 public class ClientRespawnMixin {

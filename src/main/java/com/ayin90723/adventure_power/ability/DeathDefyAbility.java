@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 死亡抗拒 — 致命伤害触发无敌并回血。
- * 解锁条件：7 里程碑（凋零之陨）
+ * 基准里程碑数：7（用于成长曲线，解锁即用；所属里程碑：凋零之陨）
  * 无敌/冷却时间从配置读取。
  */
 public class DeathDefyAbility extends AbstractAbility {

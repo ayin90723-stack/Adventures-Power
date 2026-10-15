@@ -105,6 +105,19 @@ public abstract class DeathDefyMixin {
             // 只走 setHealthDirect 直写：player.setHealth 内部 clamp(value, 0, maxHealth)，
             // maxHealth 被外部污染 < 20 时会把钳制目标 20 钳回污染值（与 DeathDefyHandler 同修复）；
             // TrueHealth backup 由下次 getHealth 惰性同步（DataItem > backup 视为合法回血）
+            // [审查修 v1.4.9.8] 门禁评估结论：**不加 isHealBlockedByDeath 门禁**
+            // 本层是 N-1 点名与 TrueHealthMixin:581 ③ 同型的"升血"写入点。按 13-verify-event.md
+            // §原#1 终裁（"成立但影响被显著夸大 → 降为 P2/P3"）+ 本轮独立核对，本点无需补门禁：
+            //   - 本层门禁是 isDeathDefyInvulnerable(gameTime)（本方法上方的无敌期判定），与 backup 无关；
+            //     其真正写出升量的场景「无敌期 + 当前血量 < clampTarget」中，DeathDefyHandler 触发时
+            //     已 setHealthDirect 到还原值并同步 backup，故此处写入与真血链路是同一语义值
+            //     （恒等重写，见 verify §原#1(c) 的不变量论证）。
+            //   - 补 isHealBlockedByDeath 会在其**唯一可达场景**（原生死亡中、血量 0）使本层完全
+            //     停止工作，而该场景恰是"die 动画期间延迟到账伤害"需要下限保护、且
+            //     DeathDefyHandler.invulEnd 已设置、语义上正应受本层保护之处 —— 收益 0、代价非零
+            //     （verify §原#1(e) 明确"不建议实施原报告的补丁"）。
+            //   - N-1 点名的三点已全部评估：本处 + TrueHealthMixin:581（条件自否定，见该处注释）
+            //     + HealingBlockMixin.onTickTailClamp（写向相反=降向，不适用）。
             HealthUtil.setHealthDirect(player, clampTarget);
         }
     }

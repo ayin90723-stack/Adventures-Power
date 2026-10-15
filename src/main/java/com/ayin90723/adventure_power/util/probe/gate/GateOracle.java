@@ -129,11 +129,18 @@ public final class GateOracle {
         }
         if (target instanceof Player) return OpenResult.NOT_APPLICABLE; // 审查修 P3#10：FAILED=善后已跑过，此处未做任何事
         if (!OPENING.add(target.getUUID())) return OpenResult.PENDING; // 已有开门尝试在等待——不重入
-        // 处决语境破盾（2026-08-21 四轮实测驱动）：合成血 Boss 的真血探针（写真血 0 →
-        // 合成读数须归 0 才翻 liveness）在盾 >0 时恒失败（读数 = 0+盾 > 0）——先清盾
-        // 给 DERIVED_BLOOD/PROGRESS 真血候选铺路（影杀处决语境清盾语义天然合理）
-        com.ayin90723.adventure_power.util.probe.MultiStoreWriter.clearShieldComponents(target);
+        // [审查修 v1.4.9.8] 依据 docs/review/v1.4.9.7/11-verify-engine.md 原 #2（复核终裁：降级 P3，
+        // 但确认成立为硬化项）：本行原位于 try 之外，是 OPENING.add（:131）之后**唯一未被 Throwable
+        // 安全网覆盖**的语句——clearShieldComponents 内的 GateAnalyzer.analyzeComposite/scanComposite
+        // 只 catch (Exception)（GateAnalyzer.java:932-935），Error 可穿透而不清 OPENING；与 v1.4.9.6
+        // 已修的同型缺陷同形状。移入 try 使 :146 的 Throwable 安全网完整覆盖 add 之后的全部代码。
+        // 复核已证伪"永久 PENDING 不可击杀"的后果（Error 经 EventBus 重抛 → 崩服；OPENING 是静态集合
+        // 重启即重建），故本次只做位置硬化，不改任何逻辑。
         try {
+            // 处决语境破盾（2026-08-21 四轮实测驱动）：合成血 Boss 的真血探针（写真血 0 →
+            // 合成读数须归 0 才翻 liveness）在盾 >0 时恒失败（读数 = 0+盾 > 0）——先清盾
+            // 给 DERIVED_BLOOD/PROGRESS 真血候选铺路（影杀处决语境清盾语义天然合理）
+            com.ayin90723.adventure_power.util.probe.MultiStoreWriter.clearShieldComponents(target);
             GateAnalyzer.GatePlan plan = GateAnalyzer.analyze(target);
             if (plan.isEmpty()) {
                 DebugLog.probe("[GateOracle] {} 无模组层 liveness 覆写，不适用", target.getClass().getSimpleName());

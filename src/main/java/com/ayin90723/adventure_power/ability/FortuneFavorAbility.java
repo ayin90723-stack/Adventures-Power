@@ -4,7 +4,7 @@ import com.ayin90723.adventure_power.config.ModConfig;
 
 /**
  * 鸿运当头 — 提升时运和抢夺等级。
- * 解锁条件：5 里程碑
+ * 基准里程碑数：5（用于成长曲线，解锁即用）
  * 成长公式：bonus = base + step × ((count - required) / 2)
  * 默认：里程碑5=+1, 7=+2, 9=+3
  */

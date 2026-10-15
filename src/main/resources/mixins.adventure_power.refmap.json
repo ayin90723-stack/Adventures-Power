@@ -1,5 +1,13 @@
 {
     "mappings": {
+        "com/ayin90723/adventure_power/mixin/KnockbackResistMovementMixin": {
+            "m_6034_": "Lnet/minecraft/world/entity/Entity;m_6034_(DDD)V",
+            "m_146884_": "Lnet/minecraft/world/entity/Entity;m_146884_(Lnet/minecraft/world/phys/Vec3;)V"
+        },
+        "com/ayin90723/adventure_power/mixin/RejectHealthManipDataMixin": {
+            "m_135381_": "Lnet/minecraft/network/syncher/SynchedEntityData;m_135381_(Lnet/minecraft/network/syncher/EntityDataAccessor;Ljava/lang/Object;)V",
+            "m_276349_": "Lnet/minecraft/network/syncher/SynchedEntityData;m_276349_(Lnet/minecraft/network/syncher/EntityDataAccessor;Ljava/lang/Object;Z)V"
+        },
         "com/ayin90723/adventure_power/mixin/PiercingGazeLivingEntityAccessor": {
             "actuallyHurt": "Lnet/minecraft/world/entity/LivingEntity;m_6475_(Lnet/minecraft/world/damagesource/DamageSource;F)V"
         },

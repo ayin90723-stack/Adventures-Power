@@ -70,6 +70,32 @@ def genMixinRemapSrg = tasks.register('genMixinRemapSrg') {
 }
 tasks.matching { it.name ==~ /run(Client|Server|GameTestServer|Data)/ }.configureEach { dependsOn genMixinRemapSrg }
 
+// [审查修 v1.4.9.8 · 批次F] dev 运行时 mixin 配置注册
+// 根因：MixinConfigs 只写在打包 jar 的 MANIFEST；dev 的 mod 坐标是目录，FML 只从该目录的
+// META-INF/MANIFEST.MF 取该属性 → dev 下 36 个 mixin 从未注册（实测两轮 + 三位子代理独立复现）。
+// 修法：在 processResources 之后把清单写进 build/resources/main/META-INF/MANIFEST.MF
+// （mod 坐标的第一个根；实测只有这个位置生效——另挂目录经 MOD_CLASSES 的方案实测无效）。
+// 生成物目录，不进版本控制；下次 processResources 会覆盖掉，故 run 任务显式依赖本任务。
+def devMixinManifest = tasks.register('devMixinManifest') {
+    def outDir = layout.buildDirectory.dir('resources/main/META-INF')
+    outputs.file(outDir.map { it.file('MANIFEST.MF') })
+    outputs.upToDateWhen { false }
+    doLast {
+        def dir = outDir.get().asFile
+        dir.mkdirs()
+        // 行尾必须 CRLF（MANIFEST 规范）
+        new File(dir, 'MANIFEST.MF').setText(
+                'Manifest-Version: 1.0\r\nMixinConfigs: mixins.adventure_power.json\r\n', 'UTF-8')
+        logger.lifecycle("devMixinManifest: 已写入 " + new File(dir, 'MANIFEST.MF'))
+    }
+}
+tasks.named('processResources') { finalizedBy devMixinManifest }
+// run* 需要它（dev 的 mod 坐标 = build/resources/main，FML 从该目录读 MixinConfigs）
+tasks.matching { it.name ==~ /run(Client|Server|GameTestServer|Data)/ }.configureEach { dependsOn devMixinManifest }
+// jar 也把 build/resources/main 当输入（processResources 的输出）→ 必须声明依赖，否则 Gradle
+// 报 "uses this output of task without declaring an explicit or implicit dependency" 而构建失败。
+tasks.named('jar') { dependsOn devMixinManifest }
+
 minecraft {
     mappings channel: mapping_channel, version: mapping_version
     copyIdeResources = true
@@ -81,6 +107,43 @@ minecraft {
             property 'forge.logging.console.level', 'debug'
             property 'mixin.env.remapRefMap', 'true'
             property 'mixin.env.refMapRemappingFile', layout.buildDirectory.file('mixin-remap-official.srg').get().asFile.absolutePath
+
+            // [审查修 v1.4.9.8 · 批次 F] dev 运行时 mixin 配置注册（此前 dev 下 36 个 mixin 从未注册）。
+            //
+            // 根因：MixinConfigs 只写在打包 jar 的 MANIFEST（见下方 jar 任务），而 dev 的 mod 坐标是
+            // 目录 build/resources/main（其中 META-INF/ 只有 mods.toml）→ MixinPlatformAgentDefault
+            // 读不到 MixinConfigs → 配置不注册。
+            //
+            // 修法：造一个只含该属性的清单目录，把它作为一个额外路径挂进本模组的 mod 坐标。
+            //
+            // 【关键 · 与最初设想不同的地方】挂载用的**不是** -Dfml.modFolders —— 该属性在 1.20.1
+            // 技术栈里不存在（已实证：对 ForgeGradle 6.0.54 / fmlloader / fmlcore / modlauncher /
+            // bootstraplauncher / forgespi / securejarhandler 及全部 253 个缓存 jar 做大小写不敏感
+            // 全字节扫描，"modFolders" 零命中；那是 1.12~1.16 时代 ForgeGradle 的旧手法）。
+            // 1.20.1 的真实机制是**环境变量 MOD_CLASSES**：
+            //   CommonLaunchHandler.getModClasses() = System.getenv("MOD_CLASSES")，
+            //   格式 "<modid>%%<path>"，多条以 File.pathSeparator 连接。
+            // ForgeGradle 的 configureTokensLazy 对该键做
+            //   env.compute("MOD_CLASSES", (k,v) -> isNullOrEmpty(v) || "dummy".equals(v) ? "{source_roots}" : v)
+            // 即：**用户预设的值原样保留**（只有空/"dummy" 才回落到默认 {source_roots}），
+            // 随后在 MinecraftRunTask.exec() 里经 RunConfig.replace 展开 {token}。
+            // 因此这里必须自己带上 {source_roots}——否则预设值会**整体替换**掉默认值，
+            // 把本模组的 resources/classes 两个根一起丢掉（mod 直接加载不了）。
+            // {source_roots} 展开即日志中的
+            //   "adventure_power%%<build/resources/main>;adventure_power%%<build/classes/java/main>"。
+            //
+            // ★ 实测结论（Lead v1.4.9.8 两轮验证）：**不能**用「额外挂一个目录」的办法——
+            //   MOD_CLASSES 追加的第二个路径根不会为 mod 坐标提供 META-INF/MANIFEST.MF
+            //   （实测：路径正确、清单存在且 CRLF 正确，但 Mixin 仍只注册 curios）。
+            //   唯一生效的形态是：清单放在 mod 的**第一个根** build/resources/main 下。
+            //   因此这里改为在 processResources 之后把清单写进该目录，并让所有 run 任务依赖它。
+            //
+            // 为什么需要清单：dev 的 mod 坐标是目录（非 jar），FML 只从 mod 坐标的 META-INF/MANIFEST.MF
+            // 取 MixinConfigs；打包 jar 的 manifest（见下方 jar 任务）在 dev 下根本不被读取。
+            // 注：必须与 4 个选择器补描述符（KnockbackResistMovementMixin / RejectHealthManipDataMixin）
+            // 同批生效——配置一旦注册，dev 侧 m_6034_/m_146884_/m_135381_/m_276349_ 会被
+            // mixin.env.remapRefMap 重映射成官方名 setPos/set，而这两个官方名各有 2 个重载，
+            // 裸名选择器会命中错重载抛 Invalid descriptor 致 dev 启动 FATAL。
             mods {
                 "${mod_id}" {
                     source sourceSets.main
