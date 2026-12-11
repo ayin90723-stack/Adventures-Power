@@ -32,8 +32,8 @@ import java.util.UUID;
  * <p>
  * 流程（每步前置 before 检查，幂等，大多数调用零写入直通）：
  * <ol>
- *   <li>门禁（排除式）+ 第 0 步血量/死亡状态归位（revive + repairHealth）</li>
- *   <li>第 0.2 步 UUID 归属校验（防双实体）</li>
+ *   <li>门禁（排除式）+ 第 0 步 UUID 归属校验（防双实体；先于任何写入——放弃路径零副作用）</li>
+ *   <li>第 0.1 步血量/死亡状态归位（revive + repairHealth）</li>
  *   <li>二级缺失分支（A3~A9 任一为假）：旧 section 残留清理 → 重注册
  *       （addNewEntityWithoutEvent，Forge patch 无事件版）/ knownUuids 直补 → tick 表
  *       直塞（add 无 isRemoved 门禁）→ 追踪重建（onTrackingStart——v1.3.9"复活后客户端
@@ -129,7 +129,18 @@ public final class ContainerRebuilder {
             UUID uuid = player.getUUID();
             ContainerAuditor.AuditResult before = ContainerAuditor.audit(player);
 
-            // 第 0 步：血量/死亡状态归位（自家既有逻辑，先保证"活着"再谈容器）——公共
+            // 第 0 步：UUID 归属校验——别的实体已占用本 UUID 则放弃（防双实体）
+            // 审查修 v1.4.9.10：本校验整体前移至 revive/修血之前——原顺序下（旧 :143-149）
+            // 放弃路径已落地 unsetRemoved/reviveCaps 与血量归位写入，与"放弃=零写入"语义
+            // 矛盾。现在冲突时直接 return，不做任何 revive/修血/容器写入
+            Entity other = level.getEntity(uuid);
+            if (other != null && other != player && !other.isRemoved()) {
+                LOGGER.warn("[容器重建] {} 放弃：UUID 已被活跃实体 {} 占用（uuid-owned-by-active-other）",
+                    player.getGameProfile().getName(), other.getClass().getName());
+                return false;
+            }
+
+            // 第 0.1 步：血量/死亡状态归位（自家既有逻辑，先保证"活着"再谈容器）——公共
             player.revive();  // Forge patch：unsetRemoved + reviveCaps
             float gateBackup;
             IAdventureProgress progress = twoStageProgress(player);
@@ -139,14 +150,6 @@ public final class ContainerRebuilder {
                 gateBackup = player.getMaxHealth();
             }
             HealthUtil.repairHealth(player, gateBackup);
-
-            // 第 0.2 步：UUID 归属校验——别的实体已占用本 UUID 则放弃（防双实体）
-            Entity other = level.getEntity(uuid);
-            if (other != null && other != player && !other.isRemoved()) {
-                LOGGER.warn("[容器重建] {} 放弃：UUID 已被活跃实体 {} 占用（uuid-owned-by-active-other）",
-                    player.getGameProfile().getName(), other.getClass().getName());
-                return false;
-            }
 
             // ========== 二级缺失分支（A3~A9 任一为假）：重注册/直补路径（Callback 由尾步统一处理） ==========
             // allowFullRebuild=false（一级轻修复模式）：跳过本分支直接落尾步——容器条目

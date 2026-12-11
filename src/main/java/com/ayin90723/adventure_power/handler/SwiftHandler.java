@@ -28,6 +28,8 @@ import java.util.UUID;
 public class SwiftHandler {
 
     private static final Map<UUID, Long> lastPush = new HashMap<>();
+    /** 审查修 v1.4.9.10：上 tick 的 walkDist，用于按实际位移回补疾跑饱食消耗 */
+    private static final Map<UUID, Double> lastWalkDist = new HashMap<>();
 
     public static void onTick(Player player, IAdventureProgress progress) {
         if (!progress.isAbilityEnabled(AbilityIds.SWIFT)) return;
@@ -48,13 +50,25 @@ public class SwiftHandler {
 
         if (!player.isSprinting()) {
             lastPush.remove(player.getUUID());
+            lastWalkDist.remove(player.getUUID());
             return;
         }
 
-        // 饱食消耗补偿：抵消原版疾跑消耗的 reduction 比例（原版约 0.1/tick）
+        // 饱食消耗补偿：按本 tick 实际位移抵消原版疾跑消耗的 reduction 比例。
+        // 审查修 v1.4.9.10：原实现每 tick 固定 -0.1×reduction，而原版疾跑消耗是
+        // 0.1/格（满速约 0.028/tick），固定回补使 exhaustionLevel 无界负值（addExhaustion
+        // 无下限），饥饿系统对疾跑玩家整体停摆。
         float reduction = ModConfig.SWIFT_EXHAUSTION_REDUCTION.get().floatValue();
         if (reduction > 0.0F) {
-            player.getFoodData().addExhaustion(-0.1F * reduction);
+            double walk = player.walkDist;
+            Double prev = lastWalkDist.put(player.getUUID(), walk);
+            if (prev != null) {
+                double moved = walk - prev;
+                // moved <= 0：重生/传送/坐标系切换；moved >= 2：异常跳变——本 tick 不回补
+                if (moved > 0.0 && moved < 2.0) {
+                    player.getFoodData().addExhaustion((float) (-0.1 * moved * reduction));
+                }
+            }
         }
 
         // 觉醒：推开半径内敌对生物

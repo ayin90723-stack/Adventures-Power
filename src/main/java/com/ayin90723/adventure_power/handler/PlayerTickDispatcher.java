@@ -11,6 +11,9 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod.EventBusSubscriber;
 import net.minecraftforge.fml.common.Mod.EventBusSubscriber.Bus;
 
+import java.util.HashMap;
+import java.util.Map;
+
 /**
  * 玩家 tick 统一分发器 - 一次取 Capability + 门禁，按固定顺序调用各能力 handler。
  * <p>
@@ -29,6 +32,17 @@ import net.minecraftforge.fml.common.Mod.EventBusSubscriber.Bus;
 @EventBusSubscriber(modid = AdventurePower.MODID, bus = Bus.FORGE)
 public class PlayerTickDispatcher {
 
+    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
+
+    /** 异常日志限频间隔（tick）：首次立即记，此后每 1200 tick 最多一条（防刷屏） */
+    private static final long ERROR_LOG_BACKOFF_TICKS = 1200;
+
+    /** 各 handler 最近一次异常日志的 gameTime（审查修 v1.4.9.10；服务端主线程单线程访问） */
+    private static final Map<String, Long> LAST_ERROR_TICK = new HashMap<>();
+
+    /** 本次分发的 gameTime（runSafely 限频基准；服务端主线程写读） */
+    private static long currentGameTime;
+
     @SubscribeEvent
     public static void onPlayerTick(TickEvent.PlayerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
@@ -45,33 +59,67 @@ public class PlayerTickDispatcher {
         // 假死态返回备份值（>0）不受影响，假死救场仍由真血链路独立完成。
         if (player.isRemoved() || player.isDeadOrDying()) return;
 
+        // 审查修 v1.4.9.10：runSafely 的异常日志限频基准（服务端主线程写读，无需同步）
+        currentGameTime = player.level().getGameTime();
+
         var progress = AdventureProgressCapability.getAdventureProgress(player).orElse(null);
         // 门禁前：开局安全网（需对非冒险者执行：补发饰品 + 自动激活冒险者）
-        PlayerTickHandler.tickSafetyNet(player);
+        runSafely("PlayerTickHandler.tickSafetyNet", () -> PlayerTickHandler.tickSafetyNet(player));
 
         if (progress == null) return;
 
         // 门禁前：庇护移动速度维护——else 恢复分支不能受 adventurer 门禁限制
         // （卸下饰品后门禁失效，若只在门禁后执行，庇护写入的 base=0 将永久锁死移动）
-        PlayerStateHandler.tickSanctuarySpeed(player, progress);
+        runSafely("PlayerStateHandler.tickSanctuarySpeed",
+            () -> PlayerStateHandler.tickSanctuarySpeed(player, progress));
 
-        if (!progress.isAdventurer() && !progress.isFullyUnlocked()) return;
+        if (!progress.isAdventurer() && !progress.isFullyUnlocked()) {
+            // 审查修 v1.4.9.10：门禁失败（能力关闭/失去冒险者身份）时移除本模组施加的隐藏夜视
+            // ——门禁失败后 AllSeeingHandler.onTick 不再被调用，原实现无任何移除路径
+            runSafely("AllSeeingHandler.cleanupIfInactive",
+                () -> AllSeeingHandler.cleanupIfInactive(player));
+            return;
+        }
 
-        // 门禁后：按固定顺序分发
-        PlayerTickHandler.onTick(player, progress);
-        PlayerStateHandler.onTick(player, progress);
-        ExplorationAbilityHandler.onTick(player, progress);
-        RecoveryHandler.onTick(player, progress);
-        KnockbackResistHandler.onTick(player, progress);
-        FortuneFavorHandler.onTick(player, progress);
-        MagnetHandler.onTick(player, progress);
-        AllSeeingHandler.onTick(player, progress);
-        SwiftHandler.onTick(player, progress);
+        // 门禁后：按固定顺序分发（顺序不变）
+        // 审查修 v1.4.9.10：每个 handler / 触发器独立异常隔离——原直调下任一 handler 抛异常会
+        // 中断本 tick 剩余全部分发（一个能力的 bug 静默吞掉后面所有能力）；日志按 name 限频
+        runSafely("PlayerTickHandler.onTick", () -> PlayerTickHandler.onTick(player, progress));
+        runSafely("PlayerStateHandler.onTick", () -> PlayerStateHandler.onTick(player, progress));
+        runSafely("ExplorationAbilityHandler.onTick", () -> ExplorationAbilityHandler.onTick(player, progress));
+        runSafely("RecoveryHandler.onTick", () -> RecoveryHandler.onTick(player, progress));
+        runSafely("KnockbackResistHandler.onTick", () -> KnockbackResistHandler.onTick(player, progress));
+        runSafely("FortuneFavorHandler.onTick", () -> FortuneFavorHandler.onTick(player, progress));
+        runSafely("MagnetHandler.onTick", () -> MagnetHandler.onTick(player, progress));
+        runSafely("AllSeeingHandler.onTick", () -> AllSeeingHandler.onTick(player, progress));
+        runSafely("SwiftHandler.onTick", () -> SwiftHandler.onTick(player, progress));
         // 里程碑触发器检测（原独立 PlayerTickEvent 订阅并入，消除每 tick 重复 resolve）
-        MilestoneTriggerManager.onTickSurviveNight(player, progress);
-        MilestoneTriggerManager.onTickYBelow(player, progress);
-        MilestoneTriggerManager.onTickReachY(player, progress);
+        runSafely("MilestoneTriggerManager.onTickSurviveNight",
+            () -> MilestoneTriggerManager.onTickSurviveNight(player, progress));
+        runSafely("MilestoneTriggerManager.onTickYBelow",
+            () -> MilestoneTriggerManager.onTickYBelow(player, progress));
+        runSafely("MilestoneTriggerManager.onTickReachY",
+            () -> MilestoneTriggerManager.onTickReachY(player, progress));
         // 二段跳落地清零（无 capability 依赖，仅需 END phase 每 tick 一次）
-        DoubleJumpHandler.onTick(player);
+        runSafely("DoubleJumpHandler.onTick", () -> DoubleJumpHandler.onTick(player));
+    }
+
+    /**
+     * 单个 handler / 触发器的异常隔离（审查修 v1.4.9.10）。
+     * <p>
+     * 逐项 try/catch(Throwable)：任一项抛错只丢失该项本 tick 的处理，后续 handler 照常执行，
+     * 调用顺序不变。日志按 name 限频——首次立即记，此后每 {@link #ERROR_LOG_BACKOFF_TICKS}
+     * tick 最多一条，防持续性异常刷屏（LOGGER.error 自带栈）。
+     */
+    private static void runSafely(String name, Runnable action) {
+        try {
+            action.run();
+        } catch (Throwable t) {
+            Long last = LAST_ERROR_TICK.get(name);
+            if (last == null || currentGameTime - last >= ERROR_LOG_BACKOFF_TICKS) {
+                LAST_ERROR_TICK.put(name, currentGameTime);
+                LOGGER.error("[PlayerTickDispatcher] {} 执行异常（本 tick 后续 handler 继续执行）", name, t);
+            }
+        }
     }
 }

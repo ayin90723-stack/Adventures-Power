@@ -153,7 +153,9 @@ public final class PendingVerifyRegistry {
             if (!pass) {
                 try {
                     e.task.onFail(target);
-                } catch (Exception ignored) {
+                } catch (Exception ex) {
+                    // 审查修 v1.4.9.10：onFail 负责清 OPENING/还原候选，异常不能静默
+                    DebugLog.probe("[pending] onFail 异常（状态清理可能不完整）: {}", ex.toString());
                 }
             }
         }

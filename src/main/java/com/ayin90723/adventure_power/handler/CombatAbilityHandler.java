@@ -73,6 +73,15 @@ public class CombatAbilityHandler {
         return COMBAT_TICK_DEDUP.add(attacker.getUUID() + ":" + target.getUUID());
     }
 
+    /** 审查修 v1.4.9.10：带伤害源的去重入口——同一 tick 的同一次攻击（含穿透三连的
+     *  二次 post，复用同一 DamageSource 实例）只结算一次；不同箭/不同挥击的 source
+     *  实例不同，互不吞并（原 (attacker,target) 键会把同 tick 多段真实命中并成一次）。 */
+    public static boolean tryMarkCombatTick(Player attacker, LivingEntity target,
+                                            net.minecraft.world.damagesource.DamageSource source) {
+        int srcId = source == null ? 0 : System.identityHashCode(source);
+        return COMBAT_TICK_DEDUP.add(attacker.getUUID() + ":" + target.getUUID() + ":" + srcId);
+    }
+
     /** 嗜血专用同 tick 去重（v1.4.0 新增）：独立前缀 key，与攻击方能力组不互斥——
      *  只防嗜血自身在穿透三连的双重 post 下同 tick 双吸血 */
     public static boolean tryMarkLifestealTick(Player attacker, LivingEntity target) {
@@ -155,7 +164,7 @@ public class CombatAbilityHandler {
             var progress = AdventureProgressCapability.getAdventureProgress(attacker).orElse(null);
             if (progress == null) return;
             if (!progress.isAdventurer() && !progress.isFullyUnlocked()) return;
-            if (!tryMarkCombatTick(attacker, target)) return;
+            if (!tryMarkCombatTick(attacker, target, event.getSource())) return;
 
             if (progress.isAbilityEnabled(AbilityIds.HEALING_BLOCK)) handleHealingBlock(event, target, attacker, progress);
             if (progress.isFullyUnlocked() && progress.isAbilityEnabled(AbilityIds.PIERCING_GAZE)) handlePiercingGazeAwakened(event, target, attacker, progress);
@@ -168,7 +177,9 @@ public class CombatAbilityHandler {
     private static void handlePiercingGazeAwakened(LivingHurtEvent event, LivingEntity target, Player attacker, IAdventureProgress progress) {
         // PVP 禁用（v1.4.9.1 可配置，默认 false）：禁无敌帧标记对玩家不生效（与穿透链共用
         // piercing_gaze_pvp_enabled，破敌之眼对玩家目标整体开关）
-        if (target instanceof Player && !ModConfig.PIERCING_GAZE_PVP_ENABLED.get()) return;
+        // 审查修 v1.4.9.10：复用 shouldPierce 单一门禁（原自建判据缺友伤段，友伤保护在该层
+        // 失效；后续新增排除条件只改 shouldPierce 时此处不再漂移）
+        if (!PiercingGazeUtil.shouldPierce(event.getSource(), target)) return;
         if (target.invulnerableTime <= 0) return;
         long endTime = target.level().getGameTime() + ModConfig.AWAKEN_PIERCING_GAZE_NO_IFRAME_TICKS.get();
         PIERCING_GAZE_NO_IFRAME_END.put(target, endTime);
@@ -261,8 +272,13 @@ public class CombatAbilityHandler {
         var source = DamageUtil.createSoulStrike(target.level(), attacker);
 
         float healthBefore = HealthUtil.getEffectiveHealth(target);
+        float absorptionBefore = target.getAbsorptionAmount();
         target.hurt(source, extraDamage);
-        float actualDealt = healthBefore - HealthUtil.getEffectiveHealth(target);
+        float healthAfter = HealthUtil.getEffectiveHealth(target);
+        float absorptionAfter = target.getAbsorptionAmount();
+        // 审查修 v1.4.9.10：判据纳入伤害吸收（与 PiercingGazeUtil 同口径）——只比血量会把
+        // "吸收吃掉伤害"误判为 hurt 被拦截，随后引擎再直写全额，资源双倍扣除
+        float actualDealt = (healthBefore + absorptionBefore) - (healthAfter + absorptionAfter);
         DebugLog.soulQuench("[淬魂] hurt 结算: 期望={} 实际={} hpBefore={} hpAfter={} alive={}",
             extraDamage, actualDealt, healthBefore, HealthUtil.getEffectiveHealth(target), target.isAlive());
 
@@ -289,7 +305,10 @@ public class CombatAbilityHandler {
         //    则 healthBefore 本身被污染，本条收益有限，真正的读侧护栏是 getHealthDirect/真血）
         //  · 新排除：{未移除, deathTime>0, getHealth>0}（复活/演出残留，旧判据会进兜底、新判据跳过）
         if (!pvpBranch && !TrustedRead.isFactuallyDead(target) && actualDealt < extraDamage - epsilon) {
-            float correctedHealth = Math.max(healthBefore - extraDamage, 0.0F);
+            // 审查修 v1.4.9.10：只补扣"尚未落到血量上的差额"（吸收已吃掉的部分不再重复扣）
+            float applied = Math.max(0.0F, actualDealt);
+            float remaining = Math.max(0.0F, extraDamage - applied);
+            float correctedHealth = Math.max(healthBefore - remaining, 0.0F);
             DebugLog.soulQuench("[淬魂] 兜底直写: hp {} → {}（hurt 被拦截/限伤，实际仅扣 {}）",
                 healthBefore, correctedHealth, actualDealt);
             // 五层引擎：L1 通用 setter → L2 对象图插针 → L3 类静态容器 → 封存补探 → exhausted

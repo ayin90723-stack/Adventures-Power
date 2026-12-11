@@ -58,7 +58,10 @@ public class AdvancementEventHandler {
             if (m.advancement() != null) {
                 Advancement adv = player.server.getAdvancements().getAdvancement(m.advancement());
                 if (adv != null && isAdvancementDone(player, adv)) {
-                    progress.unlockMilestone(m.id());
+                    // 审查修 v1.4.9.10（C4）：改走 grantMilestone 唯一入口（silent=true——
+                    // 补回可能一次命中多个里程碑，逐条播放音效/粒子/动作栏会刷屏；解锁、同步、
+                    // 翱翔飞行、觉醒级联等副作用与正常授予一致）
+                    AdventureProgressCapability.grantMilestone(player, m.id(), true);
                     anyChanged = true;
                     continue;
                 }
@@ -92,13 +95,18 @@ public class AdvancementEventHandler {
                     default -> false;
                 };
                 if (met) {
-                    progress.unlockMilestone(m.id());
+                    // 审查修 v1.4.9.10（C4）：改走 grantMilestone 唯一入口（silent=true——
+                    // 补回可能一次命中多个里程碑，逐条播放音效/粒子/动作栏会刷屏；解锁、同步、
+                    // 翱翔飞行、觉醒级联等副作用与正常授予一致）
+                    AdventureProgressCapability.grantMilestone(player, m.id(), true);
                     anyChanged = true;
                 }
             }
         }
 
         if (anyChanged) {
+            // 审查修 v1.4.9.10（C4）：grantMilestone 已在每次授予内做持久化/客户端同步/翱翔同步/
+            // 觉醒级联；此处保留整批收尾（幂等）作为无变化判定之外的统一兜底，不做删减
             SyncUtil.syncCapabilityToPersistent(player, progress);
             AdventureItemNbtUtil.syncAllAdventureItemNbt(player, progress);
             SyncUtil.syncToClient(player);

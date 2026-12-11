@@ -93,7 +93,7 @@ All milestones complete → "Adventure's Beginning" evolves into "Adventure's En
 | **Damage Resist** | Reduce all damage taken | 45% damage reduction |
 | **Unseen Hand** | Increased block interaction distance | Reach +3.3 blocks |
 | **Magnetism** | Auto-collect nearby drops | +50% radius, XP orbs also attracted |
-| **All-Seeing Eye** | Night vision + fog removal | Threat radar showing nearby hostiles |
+| **All-Seeing Eye** | Night vision + fog removal + Blindness immunity | Threat radar showing nearby hostiles |
 | **Undying Gear** | Equipment never loses durability | +2 armor per piece, +25% weapon damage |
 | **Fortune's Favor** | Boosted Fortune/Looting levels | Fortune/Looting +5 |
 | **XP Boost** | XP multiplier on orb pickup | XP multiplier ×1.5 |
@@ -136,7 +136,8 @@ All keys can be rebind in vanilla Controls settings.
 
 ### Active Skills
 
-- **Traveler's Judgment**: AoE damage to all mobs within 6 blocks (9 awakened) — base 10 + 3% of target max HP per milestone. Cooldown 30s.
+<!-- 审查修 v1.4.9.10：add current-HP basis and note that players / own tamed mobs are excluded (matches docs/能力详解.md) -->
+- **Traveler's Judgment**: AoE damage to living creatures within 6 blocks (9 awakened) — base 10 + 3% of target max HP + 3% of target current HP per milestone; excludes players and your own tamed mobs. Cooldown 30s.
 - **Traveler's Sanctuary**: Brief 5s invulnerability + clears all negative effects. Cooldown 90s. Awakened: move slowly (0.3× speed) while active.
 
 ---
@@ -152,7 +153,7 @@ All keys can be rebind in vanilla Controls settings.
 
 1. Install Minecraft Forge 1.20.1
 2. Download and install [Curios API](https://www.curseforge.com/minecraft/mc-mods/curios) (5.14.1+)
-3. Put `adventure_power-1.3.5.jar` into the `mods` folder
+3. Put `adventure_power-1.4.9.10.jar` into the `mods` folder
 4. Launch the game; you will receive the "Adventure's Beginning" after entering a world
 
 ## Building from Source
@@ -161,10 +162,13 @@ All keys can be rebind in vanilla Controls settings.
 git clone https://github.com/ayin90723-stack/Adventures-Power.git
 cd Adventures-Power
 ./gradlew build -x test
-# Artifact: build/libs/adventure_power-1.3.5.jar
+# Artifact: build/libs/adventure_power-1.4.9.10.jar
 ```
 
 **Requirements**: JDK 17, Curios API (resolved automatically via CurseMaven, see `build.gradle`).
+
+<!-- 审查修 v1.4.9.10：document the local proxy prerequisite -->
+**Proxy note**: `gradle.properties` points the build proxy at the local Clash Verge instance (`127.0.0.1:7897`); on another machine, remove those four lines or pass `-Dhttp.proxyHost=...` instead.
 
 ## Configuration
 
@@ -206,7 +210,8 @@ This project is open source under the **MIT License** — see [LICENSE](LICENSE)
 >
 > — Adventure's End
 
+<!-- 审查修 v1.4.9.10：sync all three version references with mod_version=1.4.9.10 -->
 **Author**: [ayin90723-stack](https://github.com/ayin90723-stack)  
-**Version**: v1.3.5  
+**Version**: v1.4.9.10  
 **Game Version**: Minecraft 1.20.1  
 **License**: MIT

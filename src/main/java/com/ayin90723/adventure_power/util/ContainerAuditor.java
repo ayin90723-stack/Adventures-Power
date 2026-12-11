@@ -92,6 +92,10 @@ public final class ContainerAuditor {
         CALLBACK_ENTITY_FIELD = f;
     }
 
+    /** 审查修 v1.4.9.10：A1 反射基建缺失的一次性 ERROR 标志——审计每轮每玩家都会走
+     *  callbackBelongsTo，逐条刷屏无意义；与静态块 ClassNotFoundException 分支同款提示。 */
+    private static volatile boolean callbackBasisMissingLogged;
+
     // ==================== 审计结果 ====================
 
     /** 审计产出：健康位掩码 + 攻击签名证据 + 诊断字段。 */
@@ -263,7 +267,11 @@ public final class ContainerAuditor {
         // A9 PlayerList 名册双表（getPlayers 公共方法 + playersByUUID 反射；反射不可用只查公共半边）
         try {
             PlayerList playerList = level.getServer().getPlayerList();
-            boolean inList = playerList.getPlayers().contains(player);
+            // 审查修 v1.4.9.10：名册判据由 contains 改为「计数恰为 1」，与 A8 的
+            // Collections.frequency(level.players(), player) == 1 同口径——ServerPlayer
+            // 不覆写 equals（恒等语义）故 frequency 可用；重复条目（重建链/vanilla 回调
+            // 双写）原先永远测不出，名册半边恒判健康
+            boolean inList = java.util.Collections.frequency(playerList.getPlayers(), player) == 1;
             var byUuid = PlayerListFields.playersByUUID(playerList);
             boolean inMap = byUuid == null || byUuid.containsKey(player.getUUID());
             if (inList && inMap) {
@@ -284,7 +292,17 @@ public final class ContainerAuditor {
      */
     /** 归属校验（包级可见：ContainerRebuilder 公共尾步与本审计 A1 共用同源判据）。 */
     static boolean callbackBelongsTo(EntityInLevelCallback cb, Entity entity) {
-        if (CALLBACK_ENTITY_FIELD == null) return true;
+        if (CALLBACK_ENTITY_FIELD == null) {
+            // 审查修 v1.4.9.10：原实现此处静默返回 true——降级为「仅判非 NULL」后归属校验
+            // 形同关闭（换装检测整体失效），日志里却零痕迹，排障只能靠猜。与静态块
+            // ClassNotFoundException 分支同款一次性 ERROR
+            if (!callbackBasisMissingLogged) {
+                callbackBasisMissingLogged = true;
+                LOGGER.error("[容器审计] PESM$Callback.entity 字段反射不可用，"
+                    + "A1 归属校验降级为仅判非 NULL（换装检测失效）");
+            }
+            return true;
+        }
         try {
             return CALLBACK_ENTITY_FIELD.get(cb) == entity;
         } catch (Exception e) {

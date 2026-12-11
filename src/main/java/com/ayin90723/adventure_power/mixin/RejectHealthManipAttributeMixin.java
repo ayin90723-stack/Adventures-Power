@@ -40,9 +40,14 @@ public class RejectHealthManipAttributeMixin {
 
     @Inject(method = "m_22100_", at = @At("HEAD"), cancellable = true)
     private void rejectSetBaseValue(double newValue, CallbackInfo ci) {
-        if (newValue >= SUSPICIOUS_THRESHOLD) return;
-
         AttributeInstance self = (AttributeInstance) (Object) this;
+
+        // 审查修 v1.4.9.10（D3）：非 MAX_HEALTH 属性直接放行——原序是"先按阈值过滤、再找归属"，
+        // 玩家移速/护甲等属性每次 setBaseValue 都要走一遍 O(在线玩家) 的归属扫描空转；
+        // 属性身份是 O(1) 判定，提到最前面。原有阈值与 cancel 逻辑保持不变。
+        if (self.getAttribute() != Attributes.MAX_HEALTH) return;
+
+        if (newValue >= SUSPICIOUS_THRESHOLD) return;
 
         // 优先 O(1) 查 ATTR_OWNER 映射（由 RejectHealthManipMixin.trackAttrOwner 在 getAttribute 时登记）
         LivingEntity owner = RejectHealthManipUtil.getOwner(self);

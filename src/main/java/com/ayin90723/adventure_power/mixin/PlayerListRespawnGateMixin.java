@@ -70,6 +70,11 @@ public abstract class PlayerListRespawnGateMixin {
         // 失效窗口内单次读取为空会使门禁失明——与容器审计门禁同款防御
         var progress = com.ayin90723.adventure_power.util.ContainerRebuilder.twoStageProgress(player);
         if (progress == null) {
+            // 审查修 v1.4.9.10：cap 读空但容器事实已死（isRemoved/deathTime）→ 放行重生，
+            // 防真死玩家被永久钉在死亡画面（审计链失效/重连前的唯一逃逸阀）
+            if (com.ayin90723.adventure_power.util.TrustedRead.isFactuallyDead(player)) {
+                return;
+            }
             // 保守拒绝（2026-09-02 实测定案）：持续攻击窗口内 cap 读空曾静默放行 → 未死之身
             // 真重生到出生点（21:10 与 21:29 两轮实测，复活后位置偏移为证）。cap 读空=外部
             // invalidateCaps 连招中——玩家必然存活（真死时 backup=0 的读取不受影响；cap

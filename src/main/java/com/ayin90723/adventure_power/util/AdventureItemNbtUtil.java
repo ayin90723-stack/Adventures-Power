@@ -75,7 +75,11 @@ public final class AdventureItemNbtUtil {
             // 审查修 P3#5：玩家佩戴"冒险的终点"本身即全解锁的强证据，直接恢复
             // fullyUnlocked（数据包扩张 10→12 + capability 损毁叠加时，10 < 12 的
             // 数量判定会永远丢失觉醒状态）
-            if (all.isEmpty() && playerHasAdventureEnd(player)) {
+            // 审查修 v1.4.9.10：原条件「all.isEmpty() && 持终点」把强证据判据挂进了"注册表为空"
+            // 分支——数据包扩张（10→12）/里程碑被禁后注册表非空，持终点玩家仍只走下面的数量判定，
+            // 觉醒状态丢失（正是 P3#5 注释描述的场景）。持「冒险的终点」本身即全解锁，与注册表
+            // 规模无关；数量判定保留在下方作为另一条证据路径。
+            if (playerHasAdventureEnd(player)) {
                 progress.activateFullyUnlocked();
             }
             if (!all.isEmpty() && progress.getUnlockedMilestoneCount() >= all.size()) {

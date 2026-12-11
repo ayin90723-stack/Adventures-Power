@@ -59,7 +59,25 @@ public class DeathScreenAutoDismissHandler {
      *  自动过期。放这里而非 mixin 类——@Mixin 类禁止非 private static 字段 */
     static long fakeRespawnFinisherUntil = 0L;
 
-    // 供 ClientRespawnMixin 单向写入（跨包需 public；mixin 验证器禁非 private static 字段故放此处）
+    // 审查修 v1.4.9.10（C1）：收尾窗口补 tick 基准——原实现只有 600ms wall-clock，客户端卡顿
+    //（单帧 > 600ms）时窗口在两次 tick 之间整段过期，收尾一次都没跑到（零 tick 到期）。
+    // tick 计数保证至少跑 RESPAWN_FINISHER_TICKS 次；wall-clock 保留作 level 为空/极端卡顿兜底。
+    /** 收尾窗口剩余 tick 数（markRespawnFinisher 置位，每 tick 递减，最小 0） */
+    private static int fakeRespawnFinisherTicks = 0;
+    /** 收尾窗口 tick 基准长度（12 tick ≈ 600ms@20tps，与原 wall-clock 窗口等长） */
+    private static final int RESPAWN_FINISHER_TICKS = 12;
+
+    /**
+     * 标记重生收尾窗口：同时置 wall-clock 截止（now + 600ms）与 tick 计数（12）。
+     * 审查修 v1.4.9.10（C1）——ClientRespawnMixin 调用；两者任一未过期即视为窗口内，
+     * 见 {@link #onClientTick} ①。
+     */
+    public static void markRespawnFinisher() {
+        fakeRespawnFinisherUntil = System.currentTimeMillis() + 600L;
+        fakeRespawnFinisherTicks = RESPAWN_FINISHER_TICKS;
+    }
+
+    // 保留：仅 wall-clock 单向写入口（新代码统一走 markRespawnFinisher，供 ClientRespawnMixin 单向写）
     public static void setFakeRespawnFinisherUntil(long until) {
         fakeRespawnFinisherUntil = until;
     }
@@ -73,6 +91,18 @@ public class DeathScreenAutoDismissHandler {
      *  {@code screen instanceof DeathScreen || DeathScreen$TitleConfirmScreen} 时 setScreen(null)——
      *  被第三方替换的死亡画面（本包 souloflegends 的 SekiroDiedScreen）不在白名单，重生完成后画面残留。 */
     private static net.minecraft.client.gui.screens.Screen deathScreenRef;
+
+    // 审查修 v1.4.9.10：迟到死亡画面兜底——记录实例 + 连续「玩家完全存活」tick 计数
+    /** 迟到死亡画面兜底（U1）：600ms 收尾窗口过期后才到达的死亡画面，此时玩家已存活、
+     *  ③ 的四项死亡判据全 false（不记实例），原逻辑无人关屏。本槽位独立记录「当前 screen
+     *  是 DeathScreen 且玩家有效」的实例（不依赖 dead/deathTime），连续
+     *  {@link #STALE_DEATH_SCREEN_ALIVE_TICKS} tick 五项存活判据全过才关——与 ③ 的即时
+     *  关闭链分离，避免把第三方演出画面在第一 tick 就抢关。 */
+    private static net.minecraft.client.gui.screens.Screen staleDeathScreenRef;
+    /** staleDeathScreenRef 对应的连续「玩家完全存活」tick 计数 */
+    private static int staleDeathScreenAliveTicks = 0;
+    /** 迟到死亡画面关闭所需的连续存活 tick 数（20 tick ≈ 1 秒；单 tick 存活不足以判定收尾） */
+    private static final int STALE_DEATH_SCREEN_ALIVE_TICKS = 20;
 
     /** 服务端传送确认字段（f_9766_，诊断专用反射；null=不可用跳过）。
      *  注：该字段类型是 Vec3（awaitingPositionFromClient）而非 boolean——String.valueOf
@@ -182,11 +212,17 @@ public class DeathScreenAutoDismissHandler {
         Minecraft mc = Minecraft.getInstance();
         LocalPlayer player = mc.player;
 
-        // ① 重生收尾窗口驱动（fakeRespawnFinisherUntil，ClientRespawnMixin 写）：玩家点重生后
-        //    600ms 内 vp 尚有在途演出包（收手前发出）会重开画面/重写死态——每 tick 清死态+关
-        //    画面兜住残余，窗口结束自动过期。判据为窗口标记，非死亡语境零副作用
-        if (fakeRespawnFinisherUntil > 0L) {
-            if (System.currentTimeMillis() < fakeRespawnFinisherUntil) {
+        // ① 重生收尾窗口驱动（markRespawnFinisher 写）：玩家点重生后 vp 尚有在途演出包
+        //    （收手前发出）会重开画面/重写死态——每 tick 清死态+关画面兜住残余，窗口结束自动过期。
+        //    判据为窗口标记，非死亡语境零副作用。
+        //    审查修 v1.4.9.10（C1）：窗口判据 =「剩余 tick > 0 || now < wall-clock 截止」——原实现
+        //    只有 600ms wall-clock，客户端卡顿时（一帧 > 600ms）窗口会在两次 tick 之间整段过期，
+        //    收尾一次都没跑到（零 tick 到期）；tick 计数保证至少跑 RESPAWN_FINISHER_TICKS 次，
+        //    wall-clock 保留作 level 为空/极端卡顿兜底。
+        if (fakeRespawnFinisherTicks > 0 || fakeRespawnFinisherUntil > 0L) {
+            boolean wallWindow = fakeRespawnFinisherUntil > 0L
+                && System.currentTimeMillis() < fakeRespawnFinisherUntil;
+            if (wallWindow || fakeRespawnFinisherTicks > 0) {
                 if (player != null) {
                     var acc = (LivingEntityFieldsAccessor) player;
                     if (acc.adventure_power$isDead()) {
@@ -202,7 +238,13 @@ public class DeathScreenAutoDismissHandler {
                 if (mc.screen instanceof DeathScreen) {
                     mc.setScreen(null);
                 }
+                // 审查修 v1.4.9.10（C1）：每 tick 递减 tick 计数，最小 0
+                if (fakeRespawnFinisherTicks > 0) {
+                    fakeRespawnFinisherTicks--;
+                }
             } else {
+                // 双基准均过期：一并清零（原实现只清 wall-clock，tick 计数残留会延长窗口）
+                fakeRespawnFinisherTicks = 0;
                 fakeRespawnFinisherUntil = 0L;
             }
         }
@@ -228,8 +270,9 @@ public class DeathScreenAutoDismissHandler {
             long now = System.currentTimeMillis();
             if (now - selfHealLogAt >= 1000L) {
                 selfHealLogAt = now;
-                LOGGER.warn("[客户端自愈] 本地玩家实体曾被移除（外部移除包？），已恢复移除标记/capability/"
-                    + "玩家列表/tick 表/EntityLookup+section+Callback 全链（修复前 tick 表={}）",
+                // 审查修 v1.4.9.10：措辞纠偏——各段修复独立执行，不宣称"全链成功"
+                LOGGER.warn("[客户端自愈] 本地玩家实体曾被移除（外部移除包？），已尝试恢复移除标记/capability/"
+                    + "玩家列表/tick 表/EntityLookup+section+Callback（各项执行结果见下方冻结诊断，不作全链成功断言；修复前 tick 表={}）",
                     tickingBefore ? "在" : "缺");
             }
             revivedAt = System.currentTimeMillis();
@@ -266,6 +309,34 @@ public class DeathScreenAutoDismissHandler {
                 mc.setScreen(null);
                 deathScreenRef = null;
             }
+        }
+
+        // ⑤ 迟到死亡画面兜底（U1）：① 的重生收尾窗口（600ms）过期后，vp 收手前在途的最后
+        //    一个演出包仍可能重开死亡画面——此时玩家已存活，③ 的四项死亡判据全 false（不记
+        //    实例），原逻辑无人关屏，画面残留吞按键。本段独立记录「当前 screen 是 DeathScreen
+        //    且玩家有效」的实例（不依赖 dead/deathTime），连续 STALE_DEATH_SCREEN_ALIVE_TICKS
+        //    tick 五项存活判据全过才 setScreen(null)：真死时 hp<=0 ⇒ isDeadOrDying()=true，
+        //    计数永不累积，正常死亡画面零影响；与 ③ 的即时关闭链分离（20 tick 确认后才关，
+        //    不抢关第三方演出画面）。
+        // 审查修 v1.4.9.10：新增迟到死屏兜底（记录不依赖死亡判据 + 连续 20 tick 存活确认）
+        if (player != null && mc.screen instanceof DeathScreen staleScreen) {
+            if (staleDeathScreenRef != staleScreen) {
+                // 新画面实例（或此前记录已释放）：重置计数重新观察
+                staleDeathScreenRef = staleScreen;
+                staleDeathScreenAliveTicks = 0;
+            } else if (isClientPlayerAlive(player)) {
+                if (++staleDeathScreenAliveTicks >= STALE_DEATH_SCREEN_ALIVE_TICKS) {
+                    mc.setScreen(null);
+                    staleDeathScreenRef = null;
+                    staleDeathScreenAliveTicks = 0;
+                }
+            } else {
+                // 任一存活判据不过（血量 0 / dead / deathTime>0 / 已移除）：仍在死亡语境，重新计数
+                staleDeathScreenAliveTicks = 0;
+            }
+        } else {
+            staleDeathScreenRef = null;
+            staleDeathScreenAliveTicks = 0;
         }
 
         // ④ 冻结诊断（只读零副作用）：自愈触发后 10 秒内每 20 tick 打排查快照——分辨
@@ -315,6 +386,15 @@ public class DeathScreenAutoDismissHandler {
                 LOGGER.warn("[冻结诊断] 快照异常: {}", e.toString());
             }
         }
+    }
+
+    /** 客户端玩家「完全存活」判据（U1 迟到死屏兜底专用）：移除标记/死亡方法/客户端 dead 字段/
+     *  deathTime/血量五项全过才算存活——任一不过即视为仍在死亡语境，不关闭死亡画面。
+     *  审查修 v1.4.9.10：五项判据集中一处，供 ⑤ 兜底复用 */
+    private static boolean isClientPlayerAlive(LocalPlayer player) {
+        var acc = (LivingEntityFieldsAccessor) player;
+        return !player.isRemoved() && !player.isDeadOrDying() && !acc.adventure_power$isDead()
+            && acc.adventure_power$getDeathTime() == 0 && player.getHealth() > 0.0F;
     }
 
     /** 客户端 tick 表归位（f_171630_ 反射；失败静默——诊断位会显示未归位，不影响其他自愈）。 */

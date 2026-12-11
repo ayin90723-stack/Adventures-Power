@@ -104,12 +104,14 @@ public final class ClassPointerGuard {
     /**
      * 类指针布局检测：显式 VM 参数优先；未显式指定时按 HotSpot 默认
      * （heap ≤ 32G 时 UseCompressedClassPointers 默认开启，klass 槽 4B）。
-     * 边界（v1.4.0 注）：-XX:-UseCompressedOops 会隐式关闭压缩类指针且不出现
-     * 显式参数——此场景未显式关闭 UseCompressedClassPointers 时按压缩假定，
-     * 若实际为非压缩，restore 的"保留高 4B + 写低 4B"最坏结果是换回失败 +
-     * 永久禁用（写入后 getClass 验证拦截），不会写坏对象头（恢复值保留当前
-     * 高 4B，无跨字段覆盖）。
+     * 边界（v1.4.9.10 注）：只有显式 -XX:-UseCompressedClassPointers 才是 8B
+     * klass 槽；-XX:-UseCompressedOops 与 >32G 堆在 JDK 17 下仍保持压缩类指针
+     * （-XX:+PrintFlagsFinal 实测 UseCompressedClassPointers 仍为 true，v1.4.0
+     * 注释"隐式关闭"的说法不成立）。若实际为非压缩而此处按压缩假定，restore
+     * 的"保留高 4B + 写低 4B"最坏结果是换回失败 + 永久禁用（写入后 getClass
+     * 验证拦截），不会写坏对象头（恢复值保留当前高 4B，无跨字段覆盖）。
      */
+    // 审查修 v1.4.9.10：纠正 -XX:-UseCompressedOops 隐式关闭压缩类指针的错误注释；检测逻辑不变
     private static boolean isCompressedClassPointerLayout() {
         try {
             for (String arg : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {

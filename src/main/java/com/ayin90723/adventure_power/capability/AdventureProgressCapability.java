@@ -9,7 +9,6 @@ import com.ayin90723.adventure_power.util.MilestoneRegistry;
 import com.ayin90723.adventure_power.util.ScoreboardUtil;
 import com.ayin90723.adventure_power.util.SyncUtil;
 import com.ayin90723.adventure_power.network.NetworkHandler;
-import com.ayin90723.adventure_power.ui.ClientPanelOpener;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -70,25 +69,38 @@ public class AdventureProgressCapability {
     public static final int PENDING_ABILITY = 2;
     public static final int PENDING_MILESTONE = 3;
     private static int pendingScreen = PENDING_NONE;
+    // 审查修 v1.4.9.10：pendingScreen 记录时刻（wall ms）——同步包迟到时超时作废，防无关场景突然开屏
+    private static long pendingScreenAt = 0L;
 
     /** 客户端请求同步并计划打开屏幕 */
     public static void requestSyncAndOpenScreen(int screenType) {
         pendingScreen = screenType;
+        // 审查修 v1.4.9.10：登记请求时刻（重复请求刷新时刻，取最新一次）
+        pendingScreenAt = System.currentTimeMillis();
         NetworkHandler.sendAdventureSyncRequest();
     }
 
-    /** 同步包到达后，如有等待中的屏幕则打开。
+    /** 消费待开屏请求，返回待打开的屏幕类型（{@link #PENDING_NONE} = 无请求或已超时作废）。
      * <p>
-     * 开屏动作在 {@link com.ayin90723.adventure_power.ui.ClientPanelOpener}——本类是双端
-     * {@code @EventBusSubscriber} 注解类，专用服务器上 AutomaticEventSubscriber 以
-     * initialize=true 强制加载本类，方法体直接引用 Minecraft/AdventureMainScreen 会在
-     * 类链接期触发客户端类加载被 RuntimeDistCleaner 拒绝（v1.4.9.4 服务端崩溃修复）；
-     * 本方法仅被客户端方向的进度同步包 handler 调用，运行时天然只在客户端执行 */
-    public static void tryOpenPendingScreen() {
-        if (pendingScreen == PENDING_NONE) return;
+     * 审查修 v1.4.9.10（C3）：开屏动作从双端 capability 类收回客户端类（原先经
+     * {@code ui.ClientPanelOpener} 直调）——本类是双端 {@code @EventBusSubscriber} 注解类，
+     * 专用服务器上 AutomaticEventSubscriber 以 initialize=true 强制加载，常量池里的客户端类
+     * 引用在类链接期即触发加载被 RuntimeDistCleaner 拒绝（v1.4.9.4 服务端崩溃修复）。
+     * 本方法只做「消费 + 超时裁决」，零客户端类引用；开屏调用方改为
+     * {@code ClientPanelOpener.tryOpenPending()}（客户端代码路径，服务端永不加载）。
+     */
+    public static int consumePendingScreen() {
+        if (pendingScreen == PENDING_NONE) return PENDING_NONE;
         int type = pendingScreen;
         pendingScreen = PENDING_NONE;
-        ClientPanelOpener.open(type);
+        // 审查修 v1.4.9.10：超过 2 秒的待开屏请求作废——同步包迟到/重试到达时
+        // 不再在无关场景（战斗中、别的界面刚关）突然弹出面板
+        long requestedAt = pendingScreenAt;
+        pendingScreenAt = 0L;
+        if (System.currentTimeMillis() - requestedAt > 2000L) {
+            return PENDING_NONE;
+        }
+        return type;
     }
 
     /** 能力注册表（有序，面板按此顺序显示）。从 AbilityRegistry 注册顺序生成，避免重复维护。 */
@@ -179,6 +191,19 @@ public class AdventureProgressCapability {
      * 还是网络同步，最终都通过此方法完成 Capability 更新 + NBT 同步 + 客户端通知。
      */
     public static void grantMilestone(ServerPlayer player, String milestoneId) {
+        grantMilestone(player, milestoneId, false);
+    }
+
+    /**
+     * 授予里程碑（静默开关版，审查修 v1.4.9.10：C4）。
+     * <p>
+     * 补回遗漏路径（{@code AdvancementEventHandler.catchUpMissedMilestones}）此前直接调
+     * {@link IAdventureProgress#unlockMilestone}，绕过本唯一入口——翱翔同步/觉醒级联/持久化
+     * 全靠调用方自补，易漂移。silent=true 仅静默玩家可感知的反馈（升级音效 / END_ROD 粒子 /
+     * 动作栏文案），其余副作用（解锁、持久化与客户端同步、翱翔飞行、觉醒级联）与正常授予完全
+     * 一致；补回可能一次命中多个里程碑，逐条播放反馈会刷屏。
+     */
+    public static void grantMilestone(ServerPlayer player, String milestoneId, boolean silent) {
         getAdventureProgress(player).ifPresent(progress -> {
             if (!progress.isAdventurer()) return;
             if (progress.isMilestoneUnlocked(milestoneId)) return;
@@ -195,19 +220,22 @@ public class AdventureProgressCapability {
             AdventureItemNbtUtil.syncAllAdventureItemNbt(player, progress);
             SyncUtil.syncToClient(player);
 
-            ServerLevel level = player.serverLevel();
-            level.playSound(null, player.getX(), player.getY(), player.getZ(),
-                SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1.0F, 1.0F);
-            level.sendParticles(ParticleTypes.END_ROD,
-                player.getX(), player.getY() + 1.5, player.getZ(),
-                30, 0.5, 0.5, 0.5, 0.1);
-            // 内置里程碑走 lang 键（zh/en 翻译），数据包自定义里程碑用 JSON name 兜底，
-            // 避免显示原始 key 或把中文 name 硬塞给英文玩家（统一走 Milestone.displayName()）
-            Milestone m = MilestoneRegistry.getById(milestoneId);
-            net.minecraft.network.chat.MutableComponent milestoneName = m != null
-                ? m.displayName()
-                : Component.translatable("milestone.adventure_power." + milestoneId);
-            player.displayClientMessage(milestoneName.withStyle(ChatFormatting.GREEN), true);
+            // 审查修 v1.4.9.10（C4）：玩家可感知反馈统一挂 silent 开关（音效/粒子/动作栏）
+            if (!silent) {
+                ServerLevel level = player.serverLevel();
+                level.playSound(null, player.getX(), player.getY(), player.getZ(),
+                    SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1.0F, 1.0F);
+                level.sendParticles(ParticleTypes.END_ROD,
+                    player.getX(), player.getY() + 1.5, player.getZ(),
+                    30, 0.5, 0.5, 0.5, 0.1);
+                // 内置里程碑走 lang 键（zh/en 翻译），数据包自定义里程碑用 JSON name 兜底，
+                // 避免显示原始 key 或把中文 name 硬塞给英文玩家（统一走 Milestone.displayName()）
+                Milestone m = MilestoneRegistry.getById(milestoneId);
+                net.minecraft.network.chat.MutableComponent milestoneName = m != null
+                    ? m.displayName()
+                    : Component.translatable("milestone.adventure_power." + milestoneId);
+                player.displayClientMessage(milestoneName.withStyle(ChatFormatting.GREEN), true);
+            }
 
             // ★ 全部里程碑达成 -> 冒险的开始 自动替换为 冒险的终点 + 觉醒级联
             // 不限制最后一个里程碑必须是 ELYTRA，适应任意解锁顺序

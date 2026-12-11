@@ -143,7 +143,10 @@ final class L4MethodProbe {
                 return false;
             }
         } catch (Exception e) {
-            DebugLog.probe("[L4] 扫描异常: {}", e.toString());
+            // 审查修 v1.4.9.10：异常是"本轮失败"而非"该类无写路径"——不落负缓存，
+            // 否则一次瞬态异常（CME/反射失败/代理类）永久跳过 L4
+            DebugLog.probe("[L4] 扫描异常（不封存本类）: {}", e.toString());
+            return false;
         }
         NO_PATH.add(target.getClass());
         return false;

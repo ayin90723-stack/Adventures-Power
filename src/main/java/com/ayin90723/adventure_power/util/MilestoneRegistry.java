@@ -3,6 +3,7 @@ package com.ayin90723.adventure_power.util;
 import com.ayin90723.adventure_power.AdventurePower;
 import com.ayin90723.adventure_power.ability.AbilityRegistry;
 import com.ayin90723.adventure_power.capability.AdventureProgressCapability;
+import com.ayin90723.adventure_power.handler.AdvancementEventHandler;
 import com.ayin90723.adventure_power.milestone.Milestone;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
@@ -344,6 +345,12 @@ public class MilestoneRegistry {
      * loadFromJson 和 clientInitFromNbt 共用，避免逻辑重复。
      */
     private static void applyMilestones(List<Milestone> loaded) {
+        // 审查修 v1.4.9.10：应用前先清空 countAtUnlock（能力实例是全局单例）——
+        // clear() 里本来也有这一句，但客户端 clientInitFromNbt 复用同一注册表时
+        // 不走 clear()，上一份注册表残留的 countAtUnlock 会继续参与成长公式
+        // （value = base + perMilestone × (count - countAtUnlock)，基准偏移导致数值永远错档）。
+        // 放这里对两条入口同时生效；幂等，重复调用只是把全表归零后由下方重新填充
+        AbilityRegistry.clearCountAtUnlockOverrides();
         milestones = List.copyOf(loaded);
         byId = new HashMap<>();
         byAdvancement = new HashMap<>();
@@ -605,12 +612,19 @@ public class MilestoneRegistry {
     @SubscribeEvent
     public static void onDatapackSync(OnDatapackSyncEvent event) {
         if (event.getPlayer() != null) return;
-        for (ServerPlayer p : event.getPlayerList().getPlayers()) {
+        // 审查修 v1.4.9.10：先拷贝在线玩家列表再遍历——下列补跑链会触发解锁/同步等回调，
+        // 直遍历 PlayerList 内部列表存在并发修改风险（拷贝成本仅一次 /reload）
+        List<ServerPlayer> online = new ArrayList<>(event.getPlayerList().getPlayers());
+        for (ServerPlayer p : online) {
             // /reload 缩小注册表后最终阶段自愈：9/10 时数据包删掉第 10 个里程碑 -> 9/9 已满足
             // 全部解锁，但 activateFinalStageIfReady 的级联（grantMilestone/catchUp）不会再触发
             // ——在此补跑（幂等：未满足条件或已激活时无操作）
             AdventureProgressCapability.getAdventureProgress(p).ifPresent(progress ->
                 AdventureProgressCapability.activateFinalStageIfReady(p, progress));
+            // 审查修 v1.4.9.10：/reload 后补跑成就追赶——数据包新增 advancement 里程碑时
+            // 已激活玩家不会重发成就事件（catchUpMissedMilestones 幂等：已解锁即跳过；
+            // 有变化时其内部自行 syncCapability/物品 NBT/客户端）
+            AdvancementEventHandler.catchUpMissedMilestones(p);
             SyncUtil.syncToClient(p);
         }
     }

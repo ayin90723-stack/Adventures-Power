@@ -228,6 +228,10 @@ public abstract class PiercingGazeLivingEntityMixin {
                         PiercingGazeUtil.afterPierceFallback(self, source, effectiveAmount, healthBefore, absorptionBefore);
                         // 穿透反馈（情况 A = Boss 完全拦截后的补 post + actuallyHurt 穿透）
                         PiercingGazeUtil.pierceFeedback(self);
+                        // 审查修 v1.4.9.10：标记本 hurt 调用链已由 Layer 2 完成穿透三连——Layer 0
+                        //（Player.attack/弹射物的 interceptAttackHurt）见到标记即跳过重跑，防
+                        // "穿透后血量被 Boss 恢复"时同一次攻击二次穿透（二次 post + 二次 actuallyHurt）
+                        PiercingGazeUtil.markPiercedInCurrentHurt(self);
                     }
                 } else {
                     // 情况 B：正常流程，actuallyHurt 已由原版管线执行（事件已按其结算），

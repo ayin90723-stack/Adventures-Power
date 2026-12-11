@@ -24,6 +24,9 @@
         "com/ayin90723/adventure_power/mixin/EntityFieldsAccessor": {
             "removalReason": "Lnet/minecraft/world/entity/Entity;f_146795_"
         },
+        "com/ayin90723/adventure_power/mixin/EntityPersistentDataAccessor": {
+            "adventure_power$getPersistentDataRaw": "Lnet/minecraft/world/entity/Entity;persistentData:Lnet/minecraft/nbt/CompoundTag;"
+        },
         "com/ayin90723/adventure_power/mixin/EntityLevelCallbackAccessor": {
             "levelCallback": "Lnet/minecraft/world/entity/Entity;f_146801_"
         },

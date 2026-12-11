@@ -60,7 +60,11 @@ public class DoubleJumpHandler {
             // 落地瞬间的拒绝属于落地竞态（服务端 AIR_JUMPED 在 tick END 清零，客户端
             // MovementInputUpdateEvent 已先清零）——此时客户端位置已随落地自然收敛，
             // 拉回包会把客户端预测的 Y 和御风冲刺一起拉掉，产生可见顿挫，故跳过。
-            long now = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer().getTickCount();
+            // 审查修 v1.4.9.10：getCurrentServer() 可能为 null（关服/单测环境）——
+            // 与 NetworkHandler 同款判空，避免拒绝拉回路径 NPE
+            var server = player.getServer();
+            if (server == null) return;
+            long now = server.getTickCount();
             Long last = REJECT_THROTTLE.get(player.getUUID());
             if (last == null || now - last >= 10) {
                 REJECT_THROTTLE.put(player.getUUID(), now);

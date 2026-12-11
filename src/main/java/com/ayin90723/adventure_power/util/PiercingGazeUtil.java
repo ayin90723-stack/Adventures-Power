@@ -96,6 +96,43 @@ public final class PiercingGazeUtil {
      *  递归层 HEAD 压栈捕获到本层 IN_PIERCING=true 即可跳过穿透阻断递归 */
     public static final ThreadLocal<Boolean> IN_PIERCING = ThreadLocal.withInitial(() -> false);
 
+    /** Layer 0/0.5（interceptAttackHurt）当前 hurt 调用链深度：入口自增、finally 还原。
+     *  只用于判断"当前 hurt 是否处在一层 attack 调用链内"（跨 tick 恒 0，不参与判定） */
+    private static final ThreadLocal<Integer> HURT_INTERCEPT_DEPTH = ThreadLocal.withInitial(() -> 0);
+
+    /** 本次 hurt 调用链内 Layer 2 情况 A 已完成穿透三连的目标（Layer 0 见位即跳过重跑，防二次穿透）。
+     *  审查修 v1.4.9.10：Layer 2 穿透后血量仍可能被 Boss 恢复，Layer 0 按"血量未降"再跑一轮
+     *  会造成同一次攻击二次 post + 二次 actuallyHurt（双倍伤害/双结算）。存目标实体而非布尔：
+     *  嵌套攻击的另一目标不会误消费本层标记 */
+    private static final ThreadLocal<Entity> PIERCED_IN_CURRENT_HURT = new ThreadLocal<>();
+
+    /**
+     * Layer 2 情况 A 穿透三连完成后调用（审查修 v1.4.9.10）。
+     * <p>
+     * 仅当处在一层 {@code interceptAttackHurt} 调用链内（depth>0）才置位——直接 hurt（怪物互殴、
+     * 指令伤害）不置位，避免污染下一次攻击的判定；标记由 Layer 0 消费或由最外层 finally 清理。
+     */
+    public static void markPiercedInCurrentHurt(LivingEntity self) {
+        if (HURT_INTERCEPT_DEPTH.get() > 0) {
+            PIERCED_IN_CURRENT_HURT.set(self);
+        }
+    }
+
+    /**
+     * Layer 0 在 {@code target.hurt} 返回后消费：只认本层目标，命中即清除（审查修 v1.4.9.10）。
+     *
+     * @return true 表示 Layer 2 已在本次 hurt 内对本目标完成穿透三连，本层不应再跑一轮穿透
+     */
+    public static boolean consumePiercedInCurrentHurt(Entity target) {
+        Entity pierced = PIERCED_IN_CURRENT_HURT.get();
+        if (pierced == null || pierced != target) {
+            // 另一实体的标记不消费（留给其所属链），残留由最外层 finally 清理
+            return false;
+        }
+        PIERCED_IN_CURRENT_HURT.remove();
+        return true;
+    }
+
     /** 由 {@code CombatAbilityHandler.onLivingHurt} 入口调用（事件 post 即触发）：
      *  本次 hurt 已 post 事件（全局计数 +1 并按实体记录，供 per-entity 判定） */
     public static void markVanillaHurtEventPosted(LivingEntity target) {
@@ -180,8 +217,13 @@ public final class PiercingGazeUtil {
         // finally 恢复同款弹栈模式，保持外层基线连续
         long prevScopeBase = VANILLA_HURT_SCOPE_BASE.get();
         VANILLA_HURT_SCOPE_BASE.set(VANILLA_HURT_EVENT_POST_COUNT.get());
+        // 审查修 v1.4.9.10：hurt 调用链深度标记（Layer 2 情况 A 据此把穿透标记限定在同一 hurt 链内）
+        int prevDepth = HURT_INTERCEPT_DEPTH.get();
+        HURT_INTERCEPT_DEPTH.set(prevDepth + 1);
+        // 审查修 v1.4.9.10：提交标记——首次 target.hurt 返回后置 true，catch 不再二次 hurt
+        boolean[] committed = {false};
         try {
-            return doInterceptAttackHurt(living, target, source, amount, healthBefore, absorptionBefore);
+            return doInterceptAttackHurt(living, target, source, amount, healthBefore, absorptionBefore, committed);
         } catch (Throwable t) {
             // 审查修（遗漏补，异常安全）：本方法是 Layer 0/0.5 三个 @Redirect 的返回值来源，
             // 且内部 postHurtEvent 会经事件总线调用**第三方模组的 hurt 监听器**——异常面比
@@ -193,16 +235,37 @@ public final class PiercingGazeUtil {
                 interceptFaultLogged = true;
                 LOGGER.warn("[破敌] interceptAttackHurt 顶层异常（后续同类异常静默，本次退化为原版 hurt）", t);
             }
+            // 审查修 v1.4.9.10：首次 target.hurt 已提交则绝不重发——旧实现无条件重发，hurt 之后
+            // 的任何异常（postHurtEvent/actuallyHurt/afterPierceFallback）都会再打一次满额伤害。
+            // 已提交按"已消费"返回 true（与穿透三连一致：让原版击退/火焰附加等附魔正常执行）
+            if (committed[0]) {
+                return true;
+            }
             return target.hurt(source, amount);
         } finally {
+            HURT_INTERCEPT_DEPTH.set(prevDepth);
+            if (prevDepth <= 0) {
+                // 审查修 v1.4.9.10：最外层收尾清穿透标记（异常/未消费路径防跨调用泄漏；
+                // hurt 不跨 tick，此处归零即保证标记只在同一 hurt 调用链内生效）
+                PIERCED_IN_CURRENT_HURT.remove();
+            }
             VANILLA_HURT_SCOPE_BASE.set(prevScopeBase);
         }
     }
 
-    /** {@code interceptAttackHurt} 主体（作用域基线已由外层压栈/弹栈管理）。 */
+    /** {@code interceptAttackHurt} 主体（作用域基线已由外层压栈/弹栈管理）。
+     *  {@code committed[0]} 在首次 target.hurt 返回后置 true（顶层 catch 据此不再重发 hurt）。 */
     private static boolean doInterceptAttackHurt(LivingEntity living, Entity target, DamageSource source,
-                                                 float amount, float healthBefore, float absorptionBefore) {
+                                                 float amount, float healthBefore, float absorptionBefore,
+                                                 boolean[] committed) {
         boolean hurtResult = target.hurt(source, amount);
+        // 审查修 v1.4.9.10：真伤已提交（含紧随其后的穿透三连），catch 兜底不得再重发 hurt
+        committed[0] = true;
+        // 审查修 v1.4.9.10：Layer 2 情况 A 已在本次 hurt 内完成穿透三连 -> 消费标记直接放行；
+        // 否则 "Boss 结算后恢复血量" 会让本层再跑一轮穿透（同一次攻击二次 post + 二次 actuallyHurt）
+        if (consumePiercedInCurrentHurt(target)) {
+            return true;
+        }
 
         // 实际生效（扣血或扣吸收）就放行（不管 hurtResult 真假）。用 getEffectiveHealth 直读真实血量，
         // 防 Boss 用 ASM/Mixin 改写 getHealth() 返回假值（Fantasy Ending delta 式）。

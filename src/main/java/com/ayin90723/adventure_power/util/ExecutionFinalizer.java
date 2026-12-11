@@ -73,6 +73,13 @@ public final class ExecutionFinalizer {
             DebugLog.deathFinalize(caller, "[处决善后] 目标已移除（killEntity 同栈自移除？），跳过善后 target={}", target);
             return;
         }
+        // 审查修 v1.4.9.10：dead 字段判据（与 DeathFinalizer:68 同口径）——die 已执行、
+        // 实体尚未移除的死亡动画窗口里 isRemoved 仍 false，原判据会二次发死亡事件/二次掉落
+        if (((com.ayin90723.adventure_power.mixin.LivingEntityFieldsAccessor) target)
+                .adventure_power$isDead()) {
+            DebugLog.deathFinalize(caller, "[处决善后] 死亡流程已启动（dead=true），跳过善后 target={}", target);
+            return;
+        }
 
         // ④ 手动 post LivingDeathEvent（墓碑/任务模组可正常处理）—— v1.4.9.5 顺序对齐
         //     原版 die：原版先 post 事件（可被取消，监听器在回调里看到装备未卸/掉落未落地

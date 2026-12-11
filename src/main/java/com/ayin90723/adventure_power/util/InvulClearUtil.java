@@ -70,6 +70,18 @@ public class InvulClearUtil {
      * @return 匹配的字段列表
      */
     private static List<Field> scanInvulFields(Class<?> clazz) {
+        // 审查修 v1.4.9.10：整体兜 Throwable——JDK17 模块系统下 setAccessible 抛
+        // InaccessibleObjectException（RuntimeException，旧实现只吞 IllegalAccessException），
+        // 会沿破敌 afterPierceFallback 的 hurt 热路径穿出并跳过其后的死亡结算补完；
+        // 整体失败返回空列表（负缓存，不在热路径反复抛）
+        try {
+            return scanInvulFieldsUnsafe(clazz);
+        } catch (Throwable t) {
+            return new ArrayList<>();
+        }
+    }
+
+    private static List<Field> scanInvulFieldsUnsafe(Class<?> clazz) {
         List<Field> fields = new ArrayList<>();
         Class<?> current = clazz;
         while (current != null && current != Object.class) {
@@ -99,8 +111,14 @@ public class InvulClearUtil {
                     matches = false;
                 }
                 if (matches) {
-                    field.setAccessible(true);
-                    fields.add(field);
+                    try {
+                        field.setAccessible(true);
+                        fields.add(field);
+                    } catch (Throwable t) {
+                        // 审查修 v1.4.9.10：不可访问字段记 null 哨兵（负缓存）——该类后续每次
+                        // 调用都跳过它，不在热路径上反复抛异常
+                        fields.add(null);
+                    }
                 }
             }
             current = current.getSuperclass();
@@ -120,6 +138,8 @@ public class InvulClearUtil {
     public static void clearCustomInvulTimers(LivingEntity target) {
         List<Field> fields = INVUL_FIELDS_CACHE.computeIfAbsent(target.getClass(), InvulClearUtil::scanInvulFields);
         for (Field field : fields) {
+            // 审查修 v1.4.9.10：null = 扫描期 setAccessible 失败的负缓存哨兵，热路径直接跳过
+            if (field == null) continue;
             try {
                 if (field.getType() == int.class) {
                     // 清零 int 型无敌计时器（如 moddedInvul / obsidianInvul）
@@ -138,8 +158,9 @@ public class InvulClearUtil {
                         field.setBoolean(target, false);
                     }
                 }
-            } catch (IllegalAccessException ignored) {
-                // 反射失败静默跳过
+            } catch (Throwable ignored) {
+                // 审查修 v1.4.9.10：反射失败（IllegalAccessException/IllegalArgumentException/
+                // InaccessibleObjectException 等）一律静默跳过，不得穿出 hurt 管线
             }
         }
     }

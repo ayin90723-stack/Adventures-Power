@@ -32,7 +32,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  *   <li><b>同步层（setHealth RETURN）</b>：仅在合法路径（{@code hurt()} 内部或回血）下
  *       更新备份，拒绝外部篡改路径的同步。</li>
  *   <li><b>存活性自检（tick HEAD）</b>：每 tick 检测实体是否被外部标记为已移除/零血量/
- *       死亡状态，若备份有效则立即修复--清除 removalReason、恢复血量。
+ *       死亡状态，若备份有效则立即修复--清除 removalReason、恢复血量（审查修 v1.4.9.10：
+ *       登出/换维度的合法移除 UNLOADED_WITH_PLAYER/CHANGED_DIMENSION 不放行，见自检①）。
  *       作为 {@code die()} 和 {@code isDeadOrDying()} HEAD 注入被 ASM 绕过时的最后兜底。</li>
  * </ol>
  *
@@ -535,13 +536,17 @@ public abstract class TrueHealthMixin {
         // ① 已移除复活：removalReason 被外部字段直写。
         //    v1.3.9 改为直读字段：EntityLivenessMixin 对真血玩家强制 isRemoved()=false
         //    （容器抹除防线保 tick 前提），player.isRemoved() 条件永不成立，必须直读字段。
-        //    登出/换维度（UNLOADED_WITH_PLAYER/CHANGED_DIMENSION）此处也会触发清理——
-        //    无害：这两个流程中实体已从 tick 表移除（levelCallback.onRemove），本自检不再执行；
-        //    若窗口内执行，clearRemovedFlag 只清字段不影响原版容器清理。
-        if (((EntityFieldsAccessor) (Object) player).adventure_power$getRemovalReason() != null) {
+        //    审查修 v1.4.9.10（D6）：补 UNLOADED_WITH_PLAYER/CHANGED_DIMENSION 白名单，
+        //    与事件层 TrueHealthHandler.guardPlayer 同口径——这两个是登出/换维度的合法移除，
+        //    对其 clearRemovedFlag + 修血是在跟官方卸载/换维度流程抢实体状态（旧注释"无害"
+        //    的前提是"本自检不该执行到"，而名册/容器快照类窗口里它确实会执行，属口径漂移）。
+        Entity.RemovalReason removalReason =
+            ((EntityFieldsAccessor) (Object) player).adventure_power$getRemovalReason();
+        if (removalReason != null && removalReason != Entity.RemovalReason.UNLOADED_WITH_PLAYER
+                && removalReason != Entity.RemovalReason.CHANGED_DIMENSION) {
             if (debugLog()) {
                 DebugLog.trueHealth("[MME-TrueHealth] 存活性自检：实体已移除！" +
-                    " removalReason=" + ((EntityFieldsAccessor) (Object) player).adventure_power$getRemovalReason() +
+                    " removalReason=" + removalReason +
                     " backup=" + backup + " -> clearRemovedFlag + 血量恢复");
             }
             HealthUtil.clearRemovedFlag(player);

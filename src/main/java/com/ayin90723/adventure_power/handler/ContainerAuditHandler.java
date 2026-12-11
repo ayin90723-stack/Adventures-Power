@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 容器审计驱动（v1.4.9 第一部分 1.6/1.7）——ServerTick END 周期巡检，禁用自由线程。
@@ -73,6 +74,10 @@ public class ContainerAuditHandler {
      *  否则 container_rebuild_enabled=false 且持续受击时，每个审计周期（默认 20 tick）
      *  输出一条 ERROR。 */
     private static final Set<UUID> REBUILD_OFF_WARNED = ConcurrentHashMap.newKeySet();
+
+    /** removalReason accessor 失效告警的一次性标记（审查修 v1.4.9.10）——环境级故障
+     *  （反射基建失效/accessor 未应用），逐轮逐玩家告警必刷屏，故整个进程只记一次。 */
+    private static final AtomicBoolean ACCESSOR_BROKEN_WARNED = new AtomicBoolean(false);
 
     @SubscribeEvent
     public static void onServerTick(TickEvent.ServerTickEvent event) {
@@ -139,9 +144,21 @@ public class ContainerAuditHandler {
         // reason=UNLOADED_WITH_PLAYER 的误告警防护；误重建本就被 gateOk 拦，此处只拦
         // 告警层，重登后首轮审计全绿自愈。DISCARDED 不在此列（respawn 单 tick 完成
         // 审计拍不到；攻击 discard 放行后的 reason=DISCARDED 残留需要重建兜底）
-        net.minecraft.world.entity.Entity.RemovalReason gateReason =
-            ((com.ayin90723.adventure_power.mixin.EntityFieldsAccessor) (Object) player)
+        // 审查修 v1.4.9.10：读取包 try——原实现无保护，反射基建失效/accessor 未应用时
+        // 异常会抛到 onServerTick 的 per-player catch，本玩家整轮「审计→分级→重建」链
+        // 就此短路（告警不输出、容器不修）且每轮重复。改为按 gateReason=null 降级继续
+        // （等价"无合法移除理由证据"，与 ContainerAuditor 反射失效的降级口径一致），
+        // 异常本身只记一次 WARN
+        net.minecraft.world.entity.Entity.RemovalReason gateReason = null;
+        try {
+            gateReason = ((com.ayin90723.adventure_power.mixin.EntityFieldsAccessor) (Object) player)
                 .adventure_power$getRemovalReason();
+        } catch (Throwable t) {
+            if (ACCESSOR_BROKEN_WARNED.compareAndSet(false, true)) {
+                LOGGER.warn("[容器审计] removalReason accessor 读取失败，本链降级为无证据继续"
+                    + "（后续不再重复告警）", t);
+            }
+        }
         if (gateReason == net.minecraft.world.entity.Entity.RemovalReason.UNLOADED_WITH_PLAYER
             || gateReason == net.minecraft.world.entity.Entity.RemovalReason.CHANGED_DIMENSION) {
             // [审查修 v1.4.9.8] 告警标记清理（依据复核报告 13-verify-event.md §1 原#2，成立 P2-3）：

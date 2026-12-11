@@ -405,13 +405,20 @@ public final class GateOracle {
                             } catch (Exception ignored) {
                             }
                             plan.resolved = null;
-                            OpenResult rr = runLadderTail();
-                            // 审查修 P2-3：runLadderTail 同步成功（KILL_TOOL/EXEC_COMBO
-                            // SYNC_DEAD）时清 OPENING——despawn 型成功不发 LivingDeathEvent，
-                            // onLivingDeath 兜底覆盖不到，残留会导致复活/再战 tryOpen 恒
-                            // PENDING（影杀善后死锁）
-                            if (rr != OpenResult.PENDING) {
+                            try {
+                                OpenResult rr = runLadderTail();
+                                // 审查修 P2-3：runLadderTail 同步成功（KILL_TOOL/EXEC_COMBO
+                                // SYNC_DEAD）时清 OPENING——despawn 型成功不发 LivingDeathEvent，
+                                // onLivingDeath 兜底覆盖不到，残留会导致复活/再战 tryOpen 恒
+                                // PENDING（影杀善后死锁）
+                                if (rr != OpenResult.PENDING) {
+                                    OPENING.remove(t.getUUID());
+                                }
+                            } catch (Throwable ex) {
+                                // 审查修 v1.4.9.10：异步回调内跑梯子异常必须清 OPENING，
+                                // 否则该 UUID 永久 PENDING、影杀不再善后
                                 OPENING.remove(t.getUUID());
+                                DebugLog.probe("[GateOracle] 死亡钥匙回滚梯异常: {}", ex.toString());
                             }
                         }
                     }
@@ -436,9 +443,15 @@ public final class GateOracle {
                         // runLadderTail 同步成功时清 OPENING（KILL_TOOL SYNC_DEAD 成功
                         // 路径不发 LivingDeathEvent，onLivingDeath 兜底覆盖不到——残留
                         // 会导致复活/再战 tryOpen 恒 PENDING）
-                        OpenResult rr = runLadderTail();
-                        if (rr != OpenResult.PENDING) {
+                        try {
+                            OpenResult rr = runLadderTail();
+                            if (rr != OpenResult.PENDING) {
+                                OPENING.remove(t.getUUID());
+                            }
+                        } catch (Throwable ex) {
+                            // 审查修 v1.4.9.10：onFail 内梯子异常必须清 OPENING（同 onDead）
                             OPENING.remove(t.getUUID());
+                            DebugLog.probe("[GateOracle] onFail 梯子异常: {}", ex.toString());
                         }
                     }
                 });
@@ -823,12 +836,23 @@ public final class GateOracle {
         /** 同栈 die() 终结尝试（升级梯末端 / 候选探针全败直达）：成功记 resolved，失败补跑影杀善后段。 */
         private OpenResult finishWithInlineDie() {
             OPENING.remove(target.getUUID());
-            boolean dead = false;
+            // 审查修 v1.4.9.10：die 与 confirmDead 分开 catch——die 已执行而验证异常时
+            // 不能当作"未死"直接跑处决善后（ExecutionFinalizer 已补 dead 判据，双保险）
+            boolean died = false;
             try {
                 target.die(source);
-                dead = confirmDead();
+                died = true;
             } catch (Exception e) {
                 DebugLog.probe("[GateOracle] die() 异常: {}", e.toString());
+            }
+            boolean dead = false;
+            if (died) {
+                try {
+                    dead = confirmDead();
+                } catch (Exception e) {
+                    dead = deathTimeOf(target) > 0 || target.isRemoved();
+                    DebugLog.probe("[GateOracle] confirmDead 异常（按免死态判据）: {}", e.toString());
+                }
             }
             if (dead) {
                 plan.resolved = new ResolvedPlan("INLINE_DIE", active);

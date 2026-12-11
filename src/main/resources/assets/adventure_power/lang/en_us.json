@@ -31,7 +31,7 @@
   "ability.adventure_power.magnet": "Magnetism",
   "ability.adventure_power.magnet.desc": "Automatically attract nearby dropped items",
   "ability.adventure_power.all_seeing": "All-Seeing Eye",
-  "ability.adventure_power.all_seeing.desc": "Night vision and clear fog in the Nether, End, and underwater",
+  "ability.adventure_power.all_seeing.desc": "Night vision, fog removal in the Nether, End and underwater, and immunity to Blindness",
   "ability.adventure_power.undying_gear": "Undying Gear",
   "ability.adventure_power.undying_gear.desc": "Equipment never loses durability",
   "ability.adventure_power.fortune_favor": "Fortune's Favor",

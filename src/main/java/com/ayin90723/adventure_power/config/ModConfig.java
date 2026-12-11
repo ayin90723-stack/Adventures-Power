@@ -510,7 +510,7 @@ public class ModConfig {
             .defineInRange("swift_speed_base", 0.05, 0.0, 5.0);
         SWIFT_SPEED_PER_MILESTONE = BUILDER.comment("每额外里程碑增加的移速加成比例（0.02=每里程碑+2% 移速）")
             .defineInRange("swift_speed_per_milestone", 0.02, 0.0, 3.0);
-        SWIFT_EXHAUSTION_REDUCTION = BUILDER.comment("疾跑饱食消耗降低比例（0.8=降低80%，1.0=完全免费）")
+        SWIFT_EXHAUSTION_REDUCTION = BUILDER.comment("疾跑饱食消耗降低比例（0.8=降低80%，1.0=完全免费；按本 tick 实际位移抵消原版 0.1/格 的疾跑消耗）")
             .defineInRange("swift_exhaustion_reduction", 0.8, 0.0, 1.0);
         SWIFT_WATER_DURATION = BUILDER.comment("水下加速（海豚祝福）刷新时长（tick，循环刷新保持常驻）")
             .defineInRange("swift_water_duration", 220, 60, 1200);

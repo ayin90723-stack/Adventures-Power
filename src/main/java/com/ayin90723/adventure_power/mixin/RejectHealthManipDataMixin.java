@@ -88,12 +88,15 @@ public abstract class RejectHealthManipDataMixin {
         // 模组内部写入放行（真血修复/死亡抗拒恢复/vitality 裁剪/禁疗钳制压回等）
         if (HealthUtil.INTERNAL_HEALTH_WRITE.get()) return false;
 
-        // v1.4.8 探查回血·数据层升写拦截：非玩家目标禁疗中的回血写入在此取消（写入瞬间拒绝，
-        // 覆盖"绕过 setHealth 直接 set 数据条目"的镜像回写通道；降向恒放行；字段级直写由 tick 钳制兜底）
-        if (!(owner instanceof Player player)) {
-            return owner instanceof net.minecraft.world.entity.LivingEntity living
-                && com.ayin90723.adventure_power.effect.HealingBlockEffect.isDataLayerRiseBlocked(living, newHealth);
+        // v1.4.8 探查回血·数据层升写拦截：禁疗中的回血写入在此取消（写入瞬间拒绝，覆盖
+        // "绕过 setHealth 直接 set 数据条目"的镜像回写通道；降向恒放行；字段级直写由 tick 钳制兜底）。
+        // 审查修 v1.4.9.10：玩家分支同样应用（PVP 禁疗放开后直写 data 可绕过方法层与 LivingHealEvent；
+        // 未标记玩家 TRACKED_HEALTH 无条目，天然放行）。
+        if (owner instanceof net.minecraft.world.entity.LivingEntity living
+            && com.ayin90723.adventure_power.effect.HealingBlockEffect.isDataLayerRiseBlocked(living, newHealth)) {
+            return true;
         }
+        if (!(owner instanceof Player player)) return false;
 
         // 升血放行（回血/修复）
         if (newHealth >= HealthUtil.getHealthDirect(player)) return false;

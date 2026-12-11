@@ -2,6 +2,7 @@ package com.ayin90723.adventure_power.network;
 
 import com.ayin90723.adventure_power.capability.AdventureProgressCapability;
 import com.ayin90723.adventure_power.ui.AdventureMainScreen;
+import com.ayin90723.adventure_power.ui.ClientPanelOpener;
 import com.ayin90723.adventure_power.util.MilestoneRegistry;
 import net.minecraft.client.Minecraft;
 import net.minecraft.nbt.CompoundTag;
@@ -41,6 +42,8 @@ public final class ClientPacketActions {
         mc.player.getCapability(AdventureProgressCapability.CAPABILITY).ifPresent(
             progress -> progress.deserializeNBT(data));
         // 如果有等待同步后打开的屏幕，现在打开
-        AdventureProgressCapability.tryOpenPendingScreen();
+        // 审查修 v1.4.9.10（C3）：开屏入口从双端 capability 收回客户端类——本类是客户端应用动作
+        // （可以引 ui），capability 侧只留 consumePendingScreen()（零客户端类引用）
+        ClientPanelOpener.tryOpenPending();
     }
 }

@@ -28,24 +28,32 @@ def genMixinRemapSrg = tasks.register('genMixinRemapSrg') {
     outputs.file(output)
     outputs.upToDateWhen { false }
     doLast {
-        def mcpConfigDir = new File(System.getProperty('user.home'),
-                '.gradle/caches/forge_gradle/minecraft_user_repo/de/oceanlabs/mcp/mcp_config')
+        // 审查修 v1.4.9.10：改用 Gradle 用户目录 + 递归搜索（原硬编码 user.home + 固定
+        // minecraft_user_repo 路径，自定义 GRADLE_USER_HOME/CI/新机器上找不到即抛异常）
+        def gradleCache = new File(gradle.gradleUserHomeDir, 'caches/forge_gradle')
         def tsrg = []
-        if (mcpConfigDir.isDirectory()) {
-            mcpConfigDir.eachDir { vDir ->
-                if (vDir.name.startsWith('1.20.1-')) {
-                    vDir.eachFile { f -> if (f.name.startsWith('srg_to_official_1.20.1') && f.name.endsWith('.tsrg')) tsrg << f }
+        if (gradleCache.isDirectory()) {
+            gradleCache.eachFileRecurse { f ->
+                if (f.isFile() && f.name.startsWith('srg_to_official_1.20.1') && f.name.endsWith('.tsrg')) {
+                    tsrg << f
                 }
             }
         }
+        tsrg = tsrg.sort { it.absolutePath }
         if (tsrg.isEmpty()) {
-            throw new GradleException("未找到 srg_to_official tsrg（先执行一次 build 让 ForgeGradle 下载 MCPConfig 后重试）: ${mcpConfigDir}")
+            def existing = output.get().asFile
+            if (existing.isFile() && existing.length() > 0) {
+                logger.lifecycle("genMixinRemapSrg: 未找到新 tsrg，复用已生成 ${existing.name}")
+                return
+            }
+            throw new GradleException("未找到 srg_to_official tsrg（先执行一次 build 让 ForgeGradle 下载 MCPConfig 后重试）: ${gradleCache}")
         }
+        def tsrgFile = tsrg.first()
         def outFile = output.get().asFile
         outFile.parentFile.mkdirs()
         int n = 0
         outFile.withWriter('UTF-8') { w ->
-            tsrg.first().eachLine('UTF-8') { raw ->
+            tsrgFile.eachLine('UTF-8') { raw ->
                 if (raw.isEmpty() || raw.startsWith('#')) return
                 if (!raw.startsWith('\t') && !raw.startsWith(' ')) return // 类行：跳过（1.20.1 类名不混淆）
                 def parts = raw.trim().split(/\s+/)
@@ -65,7 +73,7 @@ def genMixinRemapSrg = tasks.register('genMixinRemapSrg') {
                 }
             }
         }
-        logger.lifecycle("genMixinRemapSrg: ${n} 条成员映射 <- ${tsrg.first().name}")
+        logger.lifecycle("genMixinRemapSrg: ${n} 条成员映射 <- ${tsrgFile.name}")
     }
 }
 tasks.matching { it.name ==~ /run(Client|Server|GameTestServer|Data)/ }.configureEach { dependsOn genMixinRemapSrg }
@@ -259,3 +267,36 @@ publishing {
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
+
+// [审查修 v1.4.9.10] refmap 手工维护护栏：
+// 含 @Accessor/@Invoker 的 mixin 类必须在 refmap 中有条目（值可为空映射——Forge 补丁字段
+// 无 SRG 名，按字面名解析），否则构建期直接失败，而不是运行时 InvalidAccessorException。
+def verifyMixinRefmap = tasks.register('verifyMixinRefmap') {
+    def srcDir = file('src/main/java')
+    def refmapFile = file('src/main/resources/mixins.adventure_power.refmap.json')
+    inputs.dir(srcDir)
+    inputs.file(refmapFile)
+    doLast {
+        def rootPath = srcDir.absolutePath + File.separator
+        def accessorClasses = []
+        srcDir.eachFileRecurse { f ->
+            if (!f.name.endsWith('.java')) return
+            def text = f.getText('UTF-8')
+            // 只认行首注解，避免 javadoc 里的 {@code @Invoker} 等说明文字误命中
+            def hasMixin = text =~ /(?m)^\s*@Mixin\b/
+            def hasAccessor = text =~ /(?m)^\s*@(?:Accessor|Invoker)\b/
+            if (hasMixin.find() && hasAccessor.find()) {
+                def rel = f.absolutePath.substring(rootPath.length())
+                accessorClasses << rel.replace(File.separator, '/').replace('.java', '')
+            }
+        }
+        def refmap = new groovy.json.JsonSlurper().parse(refmapFile, 'UTF-8')
+        def mappings = refmap.mappings ?: [:]
+        def missing = accessorClasses.findAll { !mappings.containsKey(it) }
+        if (!missing.isEmpty()) {
+            throw new GradleException("verifyMixinRefmap: refmap 缺少 accessor/invoker 条目: ${missing}")
+        }
+        logger.lifecycle("verifyMixinRefmap: ${accessorClasses.size()} 个 accessor/invoker mixin 均已登记")
+    }
+}
+tasks.named('processResources') { dependsOn verifyMixinRefmap }

@@ -1118,7 +1118,10 @@ public class HealthUtil {
                 if (cached.bitPacked) {
                     // 位打包恒正向形态（probeBitsField 只产正向），写目标值位型
                     // （E2.5 复查补：按 scale 换算到字段刻度，漏乘会写错方向/量纲）
-                    bitsSet(owner, cached.field, Float.floatToRawIntBits(targetValue * cached.scale) & 0xFFFFFFFFL);
+                    // 审查修 v1.4.9.10：long 位打包保留高 32 位（原掩码会把高位永久清零）
+                    long curBits = bitsGet(owner, cached.field);
+                    bitsSet(owner, cached.field, (curBits & 0xFFFFFFFF00000000L)
+                        | (Float.floatToRawIntBits(targetValue * cached.scale) & 0xFFFFFFFFL));
                 } else if (cft == Object.class || cft == Float.class) {
                     float writeVal = cached.reverse ? cur + (reading - targetValue) : targetValue;
                     cached.field.set(owner, writeVal);
@@ -1199,6 +1202,11 @@ public class HealthUtil {
     private static LayerOutcome probeFresh(LivingEntity target, float targetValue) {
         // v1.4.3：本轮任何写入前的合成读数（多存储分配的 damage 基准；门禁探针同栈还原不影响）
         float readingBefore = target.getHealth();
+        // 审查修 v1.4.9.10：多存储缓存快路径提到最前（原位置在门禁直通道分支之后，
+        // A=主槽型合成血每刀重做 B 通路扫描；无缓存时这里只做一次弱表查）
+        if (MultiStoreWriter.strikeCached(target, targetValue)) {
+            return LayerOutcome.PROBE_HIT;
+        }
         // 门禁：DataItem 扰动后 getHealth 联动 = 正常实体（getHealth 真读槽 9），
         // DataItem 直写足够且更高效，不插针。门禁仅为性能优化，安全性仍由验证闭环保证。
         if (probeDataItemLinked(target)) {
@@ -1217,10 +1225,6 @@ public class HealthUtil {
             if (MultiStoreWriter.upgradePrimarySlot(target, targetValue, readingBefore, after)) {
                 return LayerOutcome.PROBE_HIT;
             }
-        }
-        // v1.4.3 多存储缓存快路径（先于槽插针：双分量通路已解明的实例零探测直写）
-        if (MultiStoreWriter.strikeCached(target, targetValue)) {
-            return LayerOutcome.PROBE_HIT;
         }
         // v1.4.8 存储情报定向插针：GateAnalyzer 对 getHealth 覆写读链的 ASM 分析产出
         // 位打包字段情报（intBitsToFloat 通道消费），先于全图盲扫定向探测——宿主为
@@ -1478,7 +1482,9 @@ public class HealthUtil {
                 if (Math.abs(after - before) < verifyTh) continue;
                 // 指向判据在读数刻度上与 1:1 同款：after ≈ reading − eps
                 if (Math.abs(after - (currentHealth - eps)) > driftTol) continue;
-                bitsSet(obj, f, Float.floatToRawIntBits(targetValue * scale) & 0xFFFFFFFFL);
+                // 审查修 v1.4.9.10：保留 long 高 32 位（origBits 为探测前快照）
+                bitsSet(obj, f, (origBits & 0xFFFFFFFF00000000L)
+                    | (Float.floatToRawIntBits(targetValue * scale) & 0xFFFFFFFFL));
                 if (!pathHasEntityKey(path, target)) {
                     CAP_WRITE_CACHE.put(target, new WritePath(f, new java.util.ArrayList<>(path), false, true, scale));
                 }
@@ -1607,7 +1613,9 @@ public class HealthUtil {
                         orig = f.getFloat(obj);
                     }
                     // 值闸形态分类：正向候选（血量镜像）或反向候选（承伤累计），都不匹配跳过不探
-                    boolean forward = Math.abs(orig - currentHealth) <= gateTol;
+                    // 审查修 v1.4.9.10：override 模式（多存储找 B 分量）必须用 ref 而非总读数——
+                    // 原实现使 B < 总血时无候选过闸、B ≈ 总值时误配第二分量。
+                    boolean forward = Math.abs(orig - ref) <= gateTol;
                     boolean reverse = !forward && reverseAllowed
                         && Math.abs(orig - reverseRef) <= gateTol;
                     if (!forward && !reverse) continue;
@@ -1659,7 +1667,7 @@ public class HealthUtil {
                 }
             }
         }
-        // ② 递归全部引用字段（含 Map/Collection/数组/自定义对象）
+        // ② 递归全部引用字段（含 Map/Collection/自定义对象；数组为已知盲区，下方 isArray 显式跳过）
         // v1.4.8 E1：静态 Map 仅根域（depth==0，即目标类链自身声明的 static 容器）开放递归
         // ——static WeakHashMap<实体, 值对象> 藏血型的通路入口；子层不开放（防沿静态引用
         // 拉出全局注册表级巨图，根域误入的巨容器仍有 visited 预算 + GRAPH_OVERWHELMED 兜底）。

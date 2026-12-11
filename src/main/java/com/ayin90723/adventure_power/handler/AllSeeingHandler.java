@@ -1,6 +1,8 @@
 package com.ayin90723.adventure_power.handler;
 
+import com.ayin90723.adventure_power.util.AbilityGate;
 import com.ayin90723.adventure_power.util.AbilityIds;
+import com.ayin90723.adventure_power.util.ProgressCache;
 import com.ayin90723.adventure_power.capability.IAdventureProgress;
 import com.ayin90723.adventure_power.config.ModConfig;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -32,8 +34,27 @@ public class AllSeeingHandler {
      *  运行期改配置后再改短仍能再次告警，静态布尔置位不复位的旧问题） */
     private static int lastWarnedDuration = -1;
 
+    /** 本模组施加过「隐藏夜视」的玩家（v1.4.9.10，弱 key 防泄漏）：能力关闭/门禁失败时
+     *  据此移除本模组的效果，避免误删外部来源（判据另加 showIcon/ambient 双保险）。
+     *  仅在本模组 addEffect 新建实例处登记（含 resendNightVision 的新建分支）；对外部已有实例
+     *  只重发/不登记，避免把他人来源误判成本模组效果。 */
+    private static final java.util.Map<Player, Boolean> APPLIED_HIDDEN_NIGHT_VISION =
+        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
     public static void onTick(Player player, IAdventureProgress progress) {
-        if (!progress.isAbilityEnabled(AbilityIds.ALL_SEEING)) return;
+        if (!progress.isAbilityEnabled(AbilityIds.ALL_SEEING)) {
+            // 审查修 v1.4.9.10：能力关闭时移除本模组施加的隐藏夜视（原实现只有添加没有移除路径，
+            // 关闭能力后夜视永久残留——效果实例随时间自我续期，玩家无从察觉来源）
+            cleanupIfInactive(player);
+            return;
+        }
+
+        // 审查修 v1.4.9.10：免疫失明——同时拥有失明+夜视时原版渲染为全黑（只能看见脚下），
+        // 高难整合包常用永久失明开局。源头拦截见 AllSeeingBlindnessMixin（canBeAffected HEAD）；
+        // 此处清除已存在实例，覆盖 forceAddEffect/NBT 直注等绕过 canBeAffected 的通道。
+        if (player.hasEffect(MobEffects.BLINDNESS)) {
+            player.removeEffect(MobEffects.BLINDNESS);
+        }
 
         // 夜视：剩余低于安全余量时刷新（避免每 tick addEffect 的同步开销）。
         // 原版夜视剩余 < 200 tick 会进入强度摆动（画面闪烁）。
@@ -70,7 +91,35 @@ public class AllSeeingHandler {
             // ambient=false, visible=false(无粒子), showIcon=false(无图标)
             player.addEffect(new MobEffectInstance(MobEffects.NIGHT_VISION, duration,
                 0, false, false, false));
+            // 审查修 v1.4.9.10：登记「本模组施加」，供 cleanupIfInactive 判定来源
+            APPLIED_HIDDEN_NIGHT_VISION.put(player, Boolean.TRUE);
         }
+    }
+
+    /**
+     * 移除本模组施加的隐藏夜视（v1.4.9.10 审查修）。
+     * <p>
+     * 三重判据：①曾由本模组施加（APPLIED 登记）②当前确实存在夜视实例
+     * ③该实例无图标且非环境效果——外部模组/指令给的夜视（通常 showIcon=true
+     * 或 ambient=true）不误删。由 {@link PlayerTickDispatcher} 在「能力关闭」
+     * （{@link #onTick} 早退分支）与「门禁失败」（非冒险者/未全解锁）两处调用。
+     * 移除后不主动重加；能力重新开启时 onTick 会重新施加并重新登记。
+     */
+    /** 全视之眼失明免疫判定（唯一判定源，供 {@code AllSeeingBlindnessMixin} 与 tick 清除共用）。
+     *  审查修 v1.4.9.10：能力启用 + 冒险者身份由 AbilityGate 统一门禁。 */
+    public static boolean blocksBlindness(Player player) {
+        var progress = ProgressCache.get(player);
+        return progress != null && AbilityGate.isActive(progress, AbilityIds.ALL_SEEING);
+    }
+
+    public static void cleanupIfInactive(Player player) {
+        if (player.level().isClientSide()) return;
+        // 注意用 == null 判「未登记」（Boolean 直接取反会拆箱 NPE）
+        if (APPLIED_HIDDEN_NIGHT_VISION.remove(player) == null) return;
+        MobEffectInstance existing = player.getEffect(MobEffects.NIGHT_VISION);
+        if (existing == null) return;
+        if (existing.showIcon() || existing.isAmbient()) return; // 外部来源，保留
+        player.removeEffect(MobEffects.NIGHT_VISION);
     }
 
     /**
@@ -108,6 +157,8 @@ public class AllSeeingHandler {
             // 服务端本无夜视（能力刚开启/已被清）：正常添加——新建实例路径必然发包
             player.addEffect(new MobEffectInstance(MobEffects.NIGHT_VISION, duration,
                 0, false, false, false));
+            // 审查修 v1.4.9.10：本路径同样新建了本模组实例，登记来源供 cleanupIfInactive 移除
+            APPLIED_HIDDEN_NIGHT_VISION.put(player, Boolean.TRUE);
             return;
         }
         sp.connection.send(new net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket(

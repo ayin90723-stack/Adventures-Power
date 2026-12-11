@@ -111,7 +111,16 @@ public class HealingBlockEffect extends MobEffect {
          return true;
       }
       // ① NBT 标记优先 —— 正常实体持久化路径（服务器重启后仍可恢复）
-      CompoundTag data = entity.getPersistentData();
+      // 审查修 v1.4.9.10：直读 persistentData 字段，null 直接跳过——原 getPersistentData()
+      // 会给从未使用的实体惰性 new CompoundTag（每次 setHealth/heal/tick 一次分配）。
+      CompoundTag data;
+      try {
+         data = ((com.ayin90723.adventure_power.mixin.EntityPersistentDataAccessor) entity)
+            .adventure_power$getPersistentDataRaw();
+      } catch (Throwable t) {
+         // accessor 未应用/环境异常时退回原路径（会惰性分配，但只在故障环境）
+         data = entity.getPersistentData();
+      }
       if (data != null && data.contains(NBT_KEY)) {
          long endTime = data.getLong(NBT_KEY);
          if (gameTime > endTime) {
@@ -228,7 +237,9 @@ public class HealingBlockEffect extends MobEffect {
     * 反射直写 {@code DataItem.value} 字段的字段级通道不经过 set()，仍由 tick 钳制兜底。
     */
    public static boolean isDataLayerRiseBlocked(LivingEntity target, float newHealth) {
-      if (target instanceof net.minecraft.world.entity.player.Player || target.level().isClientSide()) return false;
+      // 审查修 v1.4.9.10：玩家分支不再短路——PVP 禁疗放开后，直写 data.set(DATA_HEALTH_ID)
+      // 可绕过方法层与 LivingHealEvent；低点由 apply 的 TRACKED_HEALTH 提供（未标记玩家天然 e==null）
+      if (target.level().isClientSide()) return false;
       TrackedEntry e = TRACKED_HEALTH.get(target.getUUID());
       if (e == null || target.level().getGameTime() > e.endTime) return false;
       // 复查修（P2）：量纲对齐约定 14——容差 = max(0.01, max(0, ulp(低点)×4))。
@@ -442,12 +453,16 @@ public class HealingBlockEffect extends MobEffect {
       @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
       public static void onLivingDeath(LivingDeathEvent event) {
          LivingEntity entity = event.getEntity();
-         // 死亡时清理追踪记录、觉醒易伤（内存 + NBT）、宽限期与禁疗之触 NBT 标记（防止玩家复活后残留禁疗）
-         TRACKED_HEALTH.remove(entity.getUUID());
-         VULN_END.remove(entity.getUUID());
-         MISSING_TICKS.remove(entity.getUUID());
-         entity.getPersistentData().remove(NBT_KEY);
-         entity.getPersistentData().remove(VULN_NBT_KEY);
+         // 审查修 v1.4.9.10：只在"真死"（事件未被取消）时清理追踪/标记——被取消=复活/救场，
+         // 目标仍活着，清掉等于替对面解除禁疗（复活型 Boss 一次死亡事件即丢 debuff）。
+         // 玩家最终死亡→重生仍走 !isCanceled() 分支，原始"防复活后残留禁疗"目的不受影响。
+         if (!event.isCanceled()) {
+            TRACKED_HEALTH.remove(entity.getUUID());
+            VULN_END.remove(entity.getUUID());
+            MISSING_TICKS.remove(entity.getUUID());
+            entity.getPersistentData().remove(NBT_KEY);
+            entity.getPersistentData().remove(VULN_NBT_KEY);
+         }
          CompoundTag data = entity.getPersistentData();
          // v1.4.6 双源查询：NBT || 内存表（空 tag Boss 的 NBT 通道丢失，内存表兜底）；
          // 消费即双清（打标与消费在同一次事件分发内配对）

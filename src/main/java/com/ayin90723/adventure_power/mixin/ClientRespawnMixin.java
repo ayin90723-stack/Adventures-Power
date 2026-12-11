@@ -19,10 +19,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 确认框的「重生」分支是 m_7583_()+setScreen(null)，唯一能关画面的原版路径；用户实测
  * 绕道该路径即原地恢复）。
  * <p>
- * 本 Mixin 把确认框分支的收尾补到 {@code m_7583_} 通用路径：清死态残留
- * （dead/deathTime/死亡姿态——切断原版 setScreen(null) 被 isDeadOrDying 翻译回
- * DeathScreen 的链）+ 关闭画面——直接点「重生」同样原地恢复（服务端门禁拒绝生效，
- * 玩家坐标零偏移）。真死流程不受影响：服务端随后发 RespawnPacket 正常重建重生。
+ * 本 Mixin 把确认框分支的收尾补到 {@code m_7583_} 通用路径：清死态残留字段
+ * （dead/deathTime/死亡姿态）+ 关闭画面——直接点「重生」同样原地恢复（服务端门禁
+ * 拒绝生效，玩家坐标零偏移）。
+ * <p>
+ * 判据边界（审查修 v1.4.9.10 措辞纠偏）：清字段只改 dead/deathTime/pose 三个状态位，
+ * <b>不改血量判据</b>——{@code isDeadOrDying()} 仍是 {@code getHealth()<=0 || dead}，
+ * 真死（血量为 0）时清完字段它依旧为真；本 Mixin 也<b>不负责关闭真死画面</b>：真死的
+ * 画面收尾由服务端 RespawnPacket 经原版 {@code handleRespawn} 完成（重建实体并关屏）。
+ * 此处只补「门禁拒发重生包 → 画面永开」这条假死路径的客户端收尾。
  * <p>
  * 收尾条件（防御误伤）：仅在死亡画面开启或客户端死态残留（dead/deathTime/DYING
  * 任一）时执行——正常游戏里任何 mod 调 m_7583_ 均无副作用。
@@ -48,6 +53,8 @@ public class ClientRespawnMixin {
         if (!(mc.screen instanceof DeathScreen) && !deadState) {
             return; // 非死亡语境（第三方 mod 调用等）：零副作用
         }
+        // 审查修 v1.4.9.10：以下字段清零只为去掉客户端死态残留（死亡姿态/清理链输入），
+        // 不构成"存活"判据——真死时血量 0 让 isDeadOrDying 保持为真，画面由 RespawnPacket 收尾
         if (acc.adventure_power$isDead()) {
             acc.adventure_power$setDead(false);
         }
@@ -58,9 +65,10 @@ public class ClientRespawnMixin {
             self.setPose(Pose.STANDING);
         }
         mc.setScreen(null);
-        // 收尾窗口（600ms，防御各 tick 驱动）——mixin 类内禁止非 private static 字段，
-        // 标记放 handler（DeathScreenAutoDismissHandler），此处单向写
-        com.ayin90723.adventure_power.handler.DeathScreenAutoDismissHandler
-            .setFakeRespawnFinisherUntil(System.currentTimeMillis() + 600L);
+        // 收尾窗口（wall-clock 600ms + 12 tick 双基准，防御各 tick 驱动）——mixin 类内禁止
+        // 非 private static 字段，标记放 handler（DeathScreenAutoDismissHandler），此处单向写
+        // 审查修 v1.4.9.10（C1）：改调 markRespawnFinisher——原只设 wall-clock，客户端卡顿时
+        // 窗口可能在两次 tick 之间整段过期（零 tick 到期，一次收尾都没跑）
+        com.ayin90723.adventure_power.handler.DeathScreenAutoDismissHandler.markRespawnFinisher();
     }
 }

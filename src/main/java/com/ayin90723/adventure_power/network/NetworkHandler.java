@@ -10,6 +10,7 @@ import com.ayin90723.adventure_power.input.DoubleJumpHandler;
 import com.ayin90723.adventure_power.skill.ActiveSkillHandler;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.network.NetworkDirection;
@@ -132,6 +133,8 @@ public class NetworkHandler {
         // 审查修 P3#2/P3#3：新增限频表同步清理
         BuffTogglePacket.BUFF_TOGGLE_COOLDOWN.remove(uuid);
         DoubleJumpPacket.JUMP_COOLDOWN.remove(uuid);
+        // 审查修 v1.4.9.10：限频丢弃纠正回发表同步清理
+        DoubleJumpPacket.JUMP_CORRECTION_THROTTLE.remove(uuid);
     }
 
     // ===== 包定义 =====
@@ -158,7 +161,15 @@ public class NetworkHandler {
                 long now = server.getTickCount();
                 java.util.UUID uuid = player.getUUID();
                 Long last = JUMP_COOLDOWN.get(uuid);
-                if (last != null && now - last < 5) return;
+                if (last != null && now - last < 5) {
+                    // 审查修 v1.4.9.10：命中限频不再静默丢弃——客户端发包前已消费本空中
+                    // 周期的跳数并做了本地 Y 预测（JumpInputHandler 先 applyJump 再 send），
+                    // 服务端既不施力也不纠正时两端轨迹分叉（玩家以为跳了、服务端没跳），
+                    // 且该次跳数已消耗、本周期不重发。限频本身保留（防刷包），但按「拒绝」
+                    // 语义补拉回包，见 correctDroppedJump
+                    correctDroppedJump(player, now);
+                    return;
+                }
                 // [审查修 v1.4.9.8] 容量兜底（依据 docs/review/v1.4.9.7/13-verify-event.md
                 // 原 #8：本表与 BUFF_TOGGLE_COOLDOWN 缺同文件其余四表都有的 size 兜底）——
                 // 补登出清理之外的第二道防线，六表口径一致
@@ -173,6 +184,33 @@ public class NetworkHandler {
         /** 二段跳请求限频表（审查修 P3#3；登出清理走 clearCooldowns） */
         static final java.util.Map<java.util.UUID, Long> JUMP_COOLDOWN =
             new java.util.concurrent.ConcurrentHashMap<>();
+
+        /** 限频丢弃纠正回发节流表（审查修 v1.4.9.10；登出清理走 clearCooldowns）——
+         *  与 DoubleJumpHandler.REJECT_THROTTLE 同基准 10 tick，防刷包时回包放大。 */
+        static final java.util.Map<java.util.UUID, Long> JUMP_CORRECTION_THROTTLE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+        /**
+         * 限频丢弃时的纠正回发（审查修 v1.4.9.10）。
+         * <p>
+         * 复用 {@link DoubleJumpHandler} 拒绝路径的同一手段与同一豁免：把客户端速度重置为
+         * 服务端当前速度（防"客户端已消费跳数"的独飞/两端轨迹分叉）；落地瞬间跳过（客户端
+         * 位置已随落地自然收敛，拉回只会产生顿挫）；10 tick 节流防恶意刷包时回包放大。
+         * <p>
+         * 为什么不直接调 {@code DoubleJumpHandler}：其纠正段在私有方法体内（且会先走完整
+         * 校验/施力流程，等于废掉本处限频），故在此按同语义就地实现。
+         */
+        static void correctDroppedJump(ServerPlayer player, long now) {
+            if (player.onGround()) return;
+            java.util.UUID uuid = player.getUUID();
+            Long last = JUMP_CORRECTION_THROTTLE.get(uuid);
+            if (last != null && now - last < 10) return;
+            if (JUMP_CORRECTION_THROTTLE.size() > 2048) {
+                JUMP_CORRECTION_THROTTLE.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
+            }
+            JUMP_CORRECTION_THROTTLE.put(uuid, now);
+            player.connection.send(new ClientboundSetEntityMotionPacket(player));
+        }
     }
 
     /** 客户端→服务端：切换某个效果的排除状态 */
@@ -310,7 +348,12 @@ public class NetworkHandler {
                 // persistentData + 回发全量列表，与 AdventureSyncRequestPacket 的
                 // 放大场景相同——复用其 20 tick 冷却表，语义一致且登出清理已覆盖）
                 runOnServer(ctx, player -> {
-                    long now = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer().getTickCount();
+                    // 审查修 v1.4.9.10：切 player.getServer() 并显式判空（与 DoubleJumpPacket
+                    // 同款）——getCurrentServer() 在服务端关停/切换窗口可能返回 null，
+                    // NPE 落在 enqueueWork 任务里会整包静默失败
+                    var server = player.getServer();
+                    if (server == null) return;
+                    long now = server.getTickCount();
                     Long last = AdventureSyncRequestPacket.SYNC_REQUEST_COOLDOWN.get(player.getUUID());
                     if (last != null && now - last < 20) return; // 1s 限频，静默丢弃
                     AdventureSyncRequestPacket.SYNC_REQUEST_COOLDOWN.put(player.getUUID(), now);
@@ -383,13 +426,6 @@ public class NetworkHandler {
                 return;
             }
             runOnServer(ctx, player -> {
-                long now = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer().getTickCount();
-                Long last = TOGGLE_COOLDOWN.get(player.getUUID());
-                if (last != null && now - last < 5) return; // 限频，静默丢弃
-                if (TOGGLE_COOLDOWN.size() > 2048) {
-                    TOGGLE_COOLDOWN.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
-                }
-                TOGGLE_COOLDOWN.put(player.getUUID(), now);
                 if (AdventureProgressCapability.isAdventurer(player)
                     || AdventureProgressCapability.isFullyUnlocked(player)) {
                     // 审查修 P3（放大面）：未知 id / 未解锁 id 直接丢弃，不再触发下方
@@ -399,6 +435,19 @@ public class NetworkHandler {
                     // 关闭能力时同样返回 false，会被误判为无变更而吞掉同步
                     var toggleProgress = AdventureProgressCapability.getAdventureProgress(player);
                     if (toggleProgress.isEmpty() || !toggleProgress.get().isAbilityUnlocked(msg.id)) return;
+                    // [审查修 v1.4.9.10] 限频检查/写入整体下移到本门禁之后（与 v1.4.9.8 已修的
+                    // BuffToggle 同口径）：原实现 put 位于冒险者/解锁门禁之前，未佩戴饰品的新号
+                    // 或未解锁该能力的玩家每 5 tick 发一包即可在表里留记录、占掉限频窗口，使
+                    // 紧接着的真实 toggle 被静默丢弃。此处是该表唯一写入点，勿再补第二处 put
+                    var server = player.getServer();
+                    if (server == null) return;
+                    long now = server.getTickCount();
+                    Long last = TOGGLE_COOLDOWN.get(player.getUUID());
+                    if (last != null && now - last < 5) return; // 限频，静默丢弃
+                    if (TOGGLE_COOLDOWN.size() > 2048) {
+                        TOGGLE_COOLDOWN.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
+                    }
+                    TOGGLE_COOLDOWN.put(player.getUUID(), now);
                     AdventureProgressCapability.toggleAbility(player, msg.id);
                     SyncUtil.syncToClient(player);
                     // v1.4.0 审查修复：补 persistentData 第二层同步——toggle 是此前唯一
@@ -444,7 +493,10 @@ public class NetworkHandler {
                 return;
             }
             runOnServer(ctx, player -> {
-                long now = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer().getTickCount();
+                // 审查修 v1.4.9.10：切 player.getServer() 并显式判空（与 DoubleJumpPacket 同款）
+                var server = player.getServer();
+                if (server == null) return;
+                long now = server.getTickCount();
                 Long last = SYNC_REQUEST_COOLDOWN.get(player.getUUID());
                 if (last != null && now - last < 20) return; // 1s 限频，静默丢弃
                 if (SYNC_REQUEST_COOLDOWN.size() > 2048) {
@@ -484,7 +536,15 @@ public class NetworkHandler {
                 return;
             }
             runOnServer(ctx, player -> {
-                long now = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer().getTickCount();
+                // [审查修 v1.4.9.10] 能力门禁前移（与 v1.4.9.8 的 BuffToggle 同口径）：
+                // ActiveSkillHandler.handleSkillRelease 首行就是同一门禁（isActive），原实现
+                // 却在门禁之前检查+写入限频表——非冒险者/未解锁 active_skill 的请求同样占掉
+                // 5 tick 窗口，使紧随其后的真实释放被静默丢弃。判据复用 AbilityGate 同一断言
+                if (!AbilityGate.isAbilityActive(player, AbilityIds.ACTIVE_SKILL)) return;
+                // 审查修 v1.4.9.10：显式判空，与 DoubleJumpPacket 同款（getCurrentServer 可返回 null）
+                var server = player.getServer();
+                if (server == null) return;
+                long now = server.getTickCount();
                 Long last = SKILL_COOLDOWN.get(player.getUUID());
                 if (last != null && now - last < 5) return; // 限频，静默丢弃
                 if (SKILL_COOLDOWN.size() > 2048) {
@@ -522,13 +582,6 @@ public class NetworkHandler {
                 return;
             }
             runOnServer(ctx, player -> {
-                long now = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer().getTickCount();
-                Long last = SWITCH_COOLDOWN.get(player.getUUID());
-                if (last != null && now - last < 5) return; // 限频，静默丢弃
-                if (SWITCH_COOLDOWN.size() > 2048) {
-                    SWITCH_COOLDOWN.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
-                }
-                SWITCH_COOLDOWN.put(player.getUUID(), now);
                 if (AdventureProgressCapability.isAdventurer(player)
                     || AdventureProgressCapability.isFullyUnlocked(player)) {
                     AdventureProgressCapability.getAdventureProgress(player).ifPresent(progress -> {
@@ -539,6 +592,20 @@ public class NetworkHandler {
                             // 约 4 次/秒的 KB 级回包。有效技能槽为 0..1（HUD 同为两槽）
                             if (msg.skillIndex < 0 || msg.skillIndex > 1) return;
                             if (progress.getActiveSkillIndex() == msg.skillIndex) return;
+                            // [审查修 v1.4.9.10] 限频检查/写入下移到门禁与「无变更早退」之后
+                            // （与 v1.4.9.8 已修的 BuffToggle 同口径）：原实现位于门禁之前，
+                            // 未激活玩家、非法索引、同值请求都会占掉 5 tick 窗口。移到此处后
+                            // 只有真正会落库 + 回发 KB 级 NBT 的请求才进表；本处 put 为该表
+                            // 唯一写入点，勿再补第二处
+                            var server = player.getServer();
+                            if (server == null) return;
+                            long now = server.getTickCount();
+                            Long last = SWITCH_COOLDOWN.get(player.getUUID());
+                            if (last != null && now - last < 5) return; // 限频，静默丢弃
+                            if (SWITCH_COOLDOWN.size() > 2048) {
+                                SWITCH_COOLDOWN.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
+                            }
+                            SWITCH_COOLDOWN.put(player.getUUID(), now);
                             progress.setActiveSkillIndex(msg.skillIndex);
                             // 回发同步（v1.4.0 审查修复：移入门禁内）——接受时持久化确认，
                             // 拒绝时（两端数据短暂不一致）让客户端乐观更新回滚到服务端

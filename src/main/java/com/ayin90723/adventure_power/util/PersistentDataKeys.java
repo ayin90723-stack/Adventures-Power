@@ -23,6 +23,11 @@ public final class PersistentDataKeys {
     /** 开局安全网已执行标记（boolean）：PlayerTickHandler 首次 tick 补发+激活后置 true */
     public static final String VERIFIED_BEGIN_ITEM_KEY = "MME_VerifiedBeginItem";
 
+    /** 冒险饰品已自动发放/补发过一次标记（boolean，v1.4.9.10）：自动补发链只放行一次，
+     *  防止饰品放箱子/丢地后重新登录被重复发放（复制漏洞）；老存档无标记时仍放行一次并置位。
+     *  仅约束自动补发，显式补发（/ap activate 清除 GOT_BEGIN_KEY 后走发放链）不受影响 */
+    public static final String ADVENTURE_ITEM_GRANTED = "MME_ItemGranted";
+
     /** survive_night 里程碑「本夜已度过」标记（boolean，v1.4.0 落盘）：
      *  夜间写入、白天消费解锁；持久化后登出/死亡不丢标记 */
     public static final String SURVIVE_NIGHT_KEY = "AP_SurviveNight_Passed";

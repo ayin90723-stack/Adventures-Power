@@ -18,9 +18,22 @@ public final class ClientPanelOpener {
     private ClientPanelOpener() {
     }
 
+    // 审查修 v1.4.9.10：C3 开屏入口迁回客户端类（capability 只留 consumePendingScreen）
+    /** 消费 capability 侧的待开屏请求并按类型打开面板（审查修 v1.4.9.10：C3）。
+     *  <p>
+     *  消费/超时裁决留在双端类 {@link AdventureProgressCapability#consumePendingScreen()}
+     *  （零客户端类引用），开屏动作收在本客户端类——同步包 handler 只调本方法。 */
+    public static void tryOpenPending() {
+        int type = AdventureProgressCapability.consumePendingScreen();
+        if (type == AdventureProgressCapability.PENDING_NONE) return;
+        open(type);
+    }
+
     /** 按 pendingScreen 类型打开对应标签的冒险统一面板（仅客户端调用，无玩家上下文时静默跳过） */
     public static void open(int type) {
         Minecraft mc = Minecraft.getInstance();
+        // 审查修 v1.4.9.10：当前已有界面（死亡画面/容器/聊天等）时不顶掉——迟到同步包不得强开面板
+        if (mc.screen != null) return;
         if (mc.player == null) return;
         if (type == AdventureProgressCapability.PENDING_BUFF) {
             mc.setScreen(new AdventureMainScreen(AdventureMainScreen.Tab.BUFF));

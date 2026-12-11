@@ -33,6 +33,16 @@ public final class PesmCallbackFactory {
      *  变成 ExceptionInInitializerError 硬失败，不可取。复查修 P3-6 注释对齐）。 */
     private static volatile Constructor<?> CALLBACK_CTOR;
 
+    /** 审查修 v1.4.9.10：构造失败原为静默返回 null（容器重建失败时零线索，首例排障成本极高）。
+     *  容器审计每轮复查都会重入本工厂，同因失败逐轮刷屏只会淹没日志，故各记一次。 */
+    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
+
+    /** 审查修 v1.4.9.10：普通构造异常的一次性日志标志（主线程读写，volatile 仅作可见性保险）。 */
+    private static volatile boolean failureLogged;
+
+    /** 审查修 v1.4.9.10：构造器签名假设失效的一次性日志标志（与普通异常分开，便于区分环境变更）。 */
+    private static volatile boolean signatureMismatchLogged;
+
     private PesmCallbackFactory() {
     }
 
@@ -59,7 +69,23 @@ public final class PesmCallbackFactory {
                 CALLBACK_CTOR = ctor;
             }
             return (EntityInLevelCallback) ctor.newInstance(pesm, entity, key, section);
+        } catch (NoSuchMethodException e) {
+            // 审查修 v1.4.9.10：构造器签名假设失效——本工厂硬编码 4 参（外部 PESM 引用 +
+            // entity + long + section，javap 实证）。Minecraft/Forge 版本变更或另一套映射下
+            // 签名不符会落到这里，与「实体侧构造异常」是两类问题，单独提示便于定位
+            if (!signatureMismatchLogged) {
+                signatureMismatchLogged = true;
+                LOGGER.error("[容器重建] PESM Callback 构造失败：构造器签名假设失效"
+                    + "（PersistentEntitySectionManager$Callback 4 参构造器未找到，"
+                    + "本工厂的反射签名需按新版本复核）", e);
+            }
+            return null;
         } catch (Exception e) {
+            // 审查修 v1.4.9.10：原实现静默返回 null——容器重建失败在日志里零痕迹
+            if (!failureLogged) {
+                failureLogged = true;
+                LOGGER.error("[容器重建] PESM Callback 构造失败", e);
+            }
             return null;
         }
     }

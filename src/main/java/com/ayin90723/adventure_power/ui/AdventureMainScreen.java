@@ -45,6 +45,9 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
 
     public enum Tab { BUFF, ABILITY, MILESTONE }
 
+    // 审查修 v1.4.9.10：标签枚举数组缓存一份（原 renderTabs/mouseClicked 每次调用 Tab.values() 分配）
+    private static final Tab[] TABS = Tab.values();
+
     private Tab currentTab;
 
     // ===== 能力 tab =====
@@ -143,13 +146,18 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
         ensureMilestoneAbilityCache();
         // 打开即请求 Buff 黑名单（为切到 Buff tab 预备数据）
         NetworkHandler.sendBuffBlacklistRequest();
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.player != null) {
-            mc.player.getCapability(AdventureProgressCapability.CAPABILITY).ifPresent(p -> {
-                this.buffExtendEnabled = p.isAbilityEnabled(AbilityIds.PERPETUAL_BLESSING);
-            });
-        }
+        // 审查修 v1.4.9.10：P3-2 改走统一读取方法（20 tick 兜底桶内同步重读，见 render）
+        refreshBuffExtendEnabled();
         refreshCurrentTabData();
+    }
+
+    /** 读取恩赐永驻（Buff 永久延长）开关：init 与 20 tick 兜底桶共用，避免两处重复 capability 解析。
+     *  审查修 v1.4.9.10：原仅 init() 读一次，面板打开期间开关变更后 Buff 页「永久延长」状态不刷新 */
+    private void refreshBuffExtendEnabled() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null) return;
+        mc.player.getCapability(AdventureProgressCapability.CAPABILITY).ifPresent(p ->
+            this.buffExtendEnabled = p.isAbilityEnabled(AbilityIds.PERPETUAL_BLESSING));
     }
 
     /** Buff 黑名单同步到达回调 */
@@ -304,6 +312,9 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
 
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+        // 审查修 v1.4.9.10：P3-1 渲染前先钳制滚动偏移——基类 clampScroll 在 super.render()
+        // （本方法末尾）才执行，行渲染会先用到过期偏移（列表变短时滚出可视区）
+        clampScroll();
         // 能力/Buff tab 周期刷新（面板打开期间里程碑解锁/能力开关变更时列表与开关状态需跟进。
         // 注意：AdventureSyncPacket 只更新 capability，不触达本屏幕——能力 tab 的
         // 权威状态刷新完全依赖这里的 20-tick 兜底重建）
@@ -316,6 +327,10 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
                 } else if (currentTab == Tab.ABILITY) {
                     initAbilityData();
                 }
+                // 审查修 v1.4.9.10：P3-2 恩赐永驻开关随 20 tick 快照重读（原仅 init() 读一次）
+                refreshBuffExtendEnabled();
+                // 审查修 v1.4.9.10：P3-1 本桶内列表可能变短（Buff 到期/能力解锁变化），刷新后立即钳制
+                clampScroll();
             }
             // 审查修 P3#4：Buff tab ready=false 时每秒重发请求——1s 内 P 键开→关→开，
             // 第二次 init() 的请求落在服务端 SYNC_REQUEST_COOLDOWN 限频窗口内被静默丢弃，
@@ -338,12 +353,12 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
 
     private void renderTabs(GuiGraphics graphics, int mouseX, int mouseY) {
         Component[] labels = this.tabLabels;
-        Tab[] tabs = Tab.values();
+        // 审查修 v1.4.9.10：P3-3 改用静态缓存 TABS，避免每帧 Tab.values() 分配数组
         int totalWidth = 3 * TAB_WIDTH + 2 * TAB_GAP;
         int startX = (this.width - totalWidth) / 2;
         for (int i = 0; i < 3; i++) {
             int tx = startX + i * (TAB_WIDTH + TAB_GAP);
-            boolean active = tabs[i] == currentTab;
+            boolean active = TABS[i] == currentTab;
             boolean hover = mouseX >= tx && mouseX <= tx + TAB_WIDTH
                 && mouseY >= TAB_Y && mouseY <= TAB_Y + TAB_HEIGHT;
             int bg = active ? 0x66005500 : (hover ? 0x44FFFFFF : 0x33000000);
@@ -846,11 +861,11 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
             if (mouseY >= TAB_Y && mouseY <= TAB_Y + TAB_HEIGHT) {
                 int totalWidth = 3 * TAB_WIDTH + 2 * TAB_GAP;
                 int startX = (this.width - totalWidth) / 2;
-                Tab[] tabs = Tab.values();
+                // 审查修 v1.4.9.10：P3-3 复用静态 TABS（原每次点击 Tab.values() 分配）
                 for (int i = 0; i < 3; i++) {
                     int tx = startX + i * (TAB_WIDTH + TAB_GAP);
                     if (mouseX >= tx && mouseX <= tx + TAB_WIDTH) {
-                        switchTab(tabs[i]);
+                        switchTab(TABS[i]);
                         return true;
                     }
                 }

@@ -143,6 +143,25 @@ public class CapabilityLifecycleHandler {
         // 背包的物品会随旧实体丢弃；从 oldPlayer 读（不依赖 Forge PlayerPersisted 复制时序）
         if (event.isWasDeath()) {
             KeepOnDeathHandler.restoreKeptCurioStacks(oldPlayer, newPlayer);
+
+            // 审查修 v1.4.9.10：KeepOnDeath 暂存的饰品在上一行才回填 newPlayer，而上方 :124-136
+            // 的早期扫描扫的是 oldPlayer（死亡时背包已被 dropAllDeathLoot 清空）——capability
+            // 损毁/丢失时物品 NBT 第三层备份在此彻底失效（真机表现为重生后进度归零、需再次激活）。
+            // 回填后对 newPlayer 补扫一次；capability 已恢复正常时无操作（判据同早期块）。
+            // lambda 内重新取 capability（早期 lambda 的 progress 已过期）。
+            newPlayer.getCapability(AdventureProgressCapability.CAPABILITY).ifPresent(p -> {
+                if (!p.isAdventurer() && !p.isFullyUnlocked()) {
+                    AdventureItemNbtUtil.recoverProgressFromItems(newPlayer, p);
+                }
+                if (p.isAdventurer() || p.isFullyUnlocked()) {
+                    SyncUtil.syncCapabilityToPersistent(newPlayer, p);
+                }
+                // 与早期块一致：物品 NBT 兜底恢复触发 fullyUnlocked 时同步计分板
+                if (p.isFullyUnlocked()) {
+                    ScoreboardUtil.updateScoreboard(newPlayer, true);
+                }
+            });
+            checkAndActivateAdventurer(newPlayer);
         }
 
         // 重生/穿越末地后客户端 Capability 不会自动同步，
@@ -249,22 +268,30 @@ public class CapabilityLifecycleHandler {
                     AdventureItemNbtUtil.replaceBeginWithEnd(player);
                     return;
                 }
+                // 审查修 v1.4.9.10：已自动补发过一次则不再补发——原实现只查背包，
+                // 饰品放箱子/丢地后重登会再发一份（复制）。老存档无该标记时仍放行一次并置位；
+                // 显式补发走 /ap activate（仅未激活玩家，清 GOT_BEGIN_KEY 后进入下面的首次发放分支）
+                if (player.getPersistentData().getBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED)) return;
                 ItemStack endStack = new ItemStack(ModItems.ADVENTURE_END.get());
                 AdventureItemNbtUtil.writeMilestonesToStack(endStack, progress);
                 if (!player.getInventory().add(endStack)) {
                     player.spawnAtLocation(endStack);
                 }
+                player.getPersistentData().putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED, true);
                 return;
             }
 
             if (progress.isAdventurer()) {
                 // 冒险者 -> 应持有冒险的开始，丢失则补发
                 if (AdventureItemNbtUtil.playerHasAdventureItem(player)) return;
+                // 审查修 v1.4.9.10：同上——自动补发只放行一次（防复制）
+                if (player.getPersistentData().getBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED)) return;
                 ItemStack beginStack = new ItemStack(ModItems.ADVENTURE_BEGIN.get());
                 AdventureItemNbtUtil.writeMilestonesToStack(beginStack, progress);
                 if (!player.getInventory().add(beginStack)) {
                     player.spawnAtLocation(beginStack);
                 }
+                player.getPersistentData().putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED, true);
                 return;
             }
 
@@ -273,6 +300,8 @@ public class CapabilityLifecycleHandler {
             if (persistent.getBoolean(PersistentDataKeys.GOT_BEGIN_KEY)) return;
             if (AdventureItemNbtUtil.playerHasAdventureItem(player)) {
                 persistent.putBoolean(PersistentDataKeys.GOT_BEGIN_KEY, true);
+                // 审查修 v1.4.9.10：首次发放链同步置「已发放」标记（自动补发链一次性判据）
+                persistent.putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED, true);
                 return;
             }
 
@@ -291,6 +320,8 @@ public class CapabilityLifecycleHandler {
                         .withStyle(ChatFormatting.GOLD), false);
             }
             persistent.putBoolean(PersistentDataKeys.GOT_BEGIN_KEY, true);
+            // 审查修 v1.4.9.10：首次发放成功后置「已发放」标记（含入包失败改掉落的分支）
+            persistent.putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED, true);
         });
     }
 

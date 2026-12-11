@@ -28,8 +28,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(value = LivingEntity.class, priority = 1500)
 public abstract class DeathDefyMixin {
 
-    /** 死亡抗拒无敌期间保留的目标血量下限（与 DeathDefyHandler 一致：取 maxHealth 与 20 的较大值——
-     *  上限支持坚韧之躯等提升的最大生命值，下限防外部模组临时污染 maxHealth 导致血量过低） */
+    /** 死亡抗拒无敌期钳制目标：maxHealth 有限且 >0 时取 maxHealth（= 回满血，支持坚韧之躯等
+     *  提升的最大生命值），否则回退本常量。与 DeathDefyHandler.restoreHealth 同公式。
+     *  审查修 v1.4.9.10（D4）：原"取 maxHealth 与 20 的较大值"的 20 下限在 maxHealth 被污染
+     *  到 (0,20) 时会把钳制目标抬到上限之上，直写出 health > maxHealth 的非法态——该下限已删除。 */
     private static final float DEATH_DEFY_CLAMP_HEALTH = 20.0F;
 
     // ===== 层1：setHealth() HEAD 拦截 =====
@@ -74,8 +76,9 @@ public abstract class DeathDefyMixin {
      * {@code DataItem.value} 的降血——这是唯一不经过任何方法调用的伤害路径。
      * <p>
      * 比对目标血量和实际血量，若实际血量低于目标则将所有血量相关数据条目
-     * 强制写回目标值。固定目标血量 20（而非 {@code getMaxHealth()}）避免
-     * 亚波伦结界临时改 maxHealth 导致的钳制值错误。
+     * 强制写回目标值。目标血量随 {@code getMaxHealth()} 取（未污染时即回满血）；
+     * 审查修 v1.4.9.10（D4）起仅当 maxHealth 非有限/非正时回退常量 20，恒不高于上限
+     * （旧 {@code max(20, maxHealth)} 在污染到 (0,20) 时会造出 health > maxHealth）。
      */
     @Inject(method = "m_8119_", at = @At("TAIL"))
     private void onTickTailClamp(CallbackInfo ci) {
@@ -89,21 +92,22 @@ public abstract class DeathDefyMixin {
         if (!progress.isDeathDefyInvulnerable(player.level().getGameTime())) return;
 
         float current = HealthUtil.getHealthDirect(player);
-        // 钳制目标与 DeathDefyHandler 一致：max(20, maxHealth)——低 maxHealth（<20）时
-        // 固定 20 会超出上限，统一两处语义
+        // 钳制目标与 DeathDefyHandler.restoreHealth 同公式：maxHealth 有限且 >0 时取 maxHealth，
+        // 否则回退常量 20。审查修 v1.4.9.10（D4）：原 max(20, maxHealth) 在 maxHealth 被污染到
+        // (0,20) 时目标高于上限，setHealthDirect 直写出 health > maxHealth 的非法态
         // 审查修（遗漏补，与 DeathDefyHandler 同款有限性守卫）：Math.max 对 NaN 传播，
         // maxHealth 被 modifier 通道污染成 NaN 时 clampTarget 也是 NaN → `current < NaN` 恒 false
         // → 本 tick 兜底钳制静默失效（玩家停在 0 血不死也不被救回）；+Inf 时算出 +Inf、写入被
         // 数据层 isSpecialFloat 拦下，同样不放行。降级为下限常量即可（与事件的救场语义一致）
         float maxHealth = player.getMaxHealth();
-        float clampTarget = Float.isFinite(maxHealth)
-            ? Math.max(DEATH_DEFY_CLAMP_HEALTH, maxHealth) : DEATH_DEFY_CLAMP_HEALTH;
+        float clampTarget = Float.isFinite(maxHealth) && maxHealth > 0.0F
+            ? maxHealth : DEATH_DEFY_CLAMP_HEALTH;
         if (current < clampTarget) {
             // catchSetTrueHealth 直写了 DataItem.value → getHealth() 已反映新值
             // setAllHealthLikeRaw 遍历所有血量条目并直接用反射写回，
             // 覆盖 VarHandle 直写的结果。
-            // 只走 setHealthDirect 直写：player.setHealth 内部 clamp(value, 0, maxHealth)，
-            // maxHealth 被外部污染 < 20 时会把钳制目标 20 钳回污染值（与 DeathDefyHandler 同修复）；
+            // 只走 setHealthDirect 直写：player.setHealth 内部 clamp(value, 0, maxHealth) 会按污染值截断——
+            // 审查修 v1.4.9.10 起目标恒 ≤ maxHealth，直写只为绕过方法层拦截（与 DeathDefyHandler 同修复）；
             // TrueHealth backup 由下次 getHealth 惰性同步（DataItem > backup 视为合法回血）
             // [审查修 v1.4.9.8] 门禁评估结论：**不加 isHealBlockedByDeath 门禁**
             // 本层是 N-1 点名与 TrueHealthMixin:581 ③ 同型的"升血"写入点。按 13-verify-event.md

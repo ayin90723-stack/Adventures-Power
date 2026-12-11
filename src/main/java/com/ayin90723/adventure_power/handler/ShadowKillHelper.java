@@ -237,6 +237,9 @@ public class ShadowKillHelper {
         //     影杀善后兜底：SYNC_DEAD 直接返回；PENDING 轮询等待（超时降级链末端自动补跑
         //     ExecutionFinalizer 善后段，v1.4.6 提权自 finalizeSaturationKill）；FAILED 继续
         //     既有饱和链。淬魂磨血不触发（伤害语义与开门语义冲突，接入点仅在处决）
+        // 审查修 v1.4.9.10：gate/gateEntered 提到 try 外——catch 需要判断是否已进入 GateOracle
+        GateOracle.OpenResult gate = null;
+        boolean gateEntered = false;
         try {
             boolean zeroed = BloodWriteEngine.execute(target, 0.0F, com.ayin90723.adventure_power.util.DebugLog.EngineCaller.SHADOW_KILL);
             // v1.4.3 六轮：触发判据改用容器层事实 isRemoved（五轮的 isAlive 判定被 liveness
@@ -255,7 +258,7 @@ public class ShadowKillHelper {
                 // 窗口末的异步回调由 GateAttempt.caller 快照 + GateOracle.registerPending 一并覆盖
                 // （该快照取自本处设置的值，故本处的包裹是异步日志归属的前提，勿删）
                 DebugLog.EngineCaller prevCaller = DebugLog.setEngineCaller(DebugLog.EngineCaller.SHADOW_KILL);
-                GateOracle.OpenResult gate;
+                gateEntered = true; // 审查修 v1.4.9.10：已进入 GateOracle（善后可能已在其内部跑过）
                 try {
                     gate = GateOracle.tryOpen(target, source,
                         () -> com.ayin90723.adventure_power.util.ExecutionFinalizer.finalizeKill(
@@ -280,6 +283,15 @@ public class ShadowKillHelper {
             HealthUtil.zeroAllSynchedFloats(target);
         } catch (Exception e) {
             LOGGER.error("[ShadowKill] 归零段失败（①①b①c），继续移除链 target={}", target, e);
+            // 审查修 v1.4.9.10：GateOracle 已进入且未回 NOT_APPLICABLE 时不再补跑处决善后——
+            // FAILED 的善后已由 tryOpen 内部 finalizeFallback 跑过、PENDING 已挂轮询，tryOpen
+            // 自身抛异常时无法确认，一律按"可能已善后"处理；双跑 = 双发死亡事件 + 双掉战利品。
+            // NOT_APPLICABLE（未做任何事）与进入前异常仍按原逻辑落下方 finalizeKill
+            if (gateEntered && gate != GateOracle.OpenResult.NOT_APPLICABLE) {
+                LOGGER.warn("[ShadowKill] 归零段异常时 GateOracle 已介入（{}），跳过处决善后防双跑 target={}",
+                    gate != null ? gate : "tryOpen 未返回", target);
+                return;
+            }
         }
 
         com.ayin90723.adventure_power.util.ExecutionFinalizer.finalizeKill(
@@ -540,53 +552,30 @@ public class ShadowKillHelper {
     }
 
     /**
-     * 检测 shadowData 中的 target 是否存在，无效（死亡/卸载/换实体）则清理。
-     * 宽限为 2 个清理周期（SHADOW_KILL_CLEANUP_INTERVAL × 2，默认 200×2=400 tick）——
-     * 本方法只在全局清理里按周期调用，MISSING_TARGET_TICKS 的计数单位是"清理周期"而非 tick，
-     * 防跨维度传送时 target 短暂不在任何维度被误清。
+     * 清理 shadowData 中已"死亡"的 target 条目（只认容器事实死亡）。
+     * <p>
+     * 审查修 v1.4.9.10：删除"目标查不到（{@code level.getEntity(uuid)} 返回 null）连续 2 个清理
+     * 周期即清空"的路径——区块卸载/远行时 getEntity 同样返回 null，旧实现会在目标仍存活时把
+     * 影子血量与 BossBar 静默抹掉（玩家跨维度或离开加载范围就白磨）。现只认
+     * {@link com.ayin90723.adventure_power.util.TrustedRead#isFactuallyDead}（isRemoved/deathTime
+     * 容器事实，不受 getHealth/isAlive 覆写影响；0 血未移除的幽灵态不会被误清）。
+     * 未加载区块内的目标保持现状，由 NBT_SP_END_TIME 硬过期兜底；死亡事件
+     * {@code onLivingDeath} 仍是主清理路径。
      */
     private static void cleanupInvalidTargets(CompoundTag shadowData, MinecraftServer server, UUID attackerId) {
-        Set<UUID> found = new HashSet<>();
         for (ServerLevel level : server.getAllLevels()) {
-            for (String uuidKey : shadowData.getAllKeys()) {
+            for (String uuidKey : new ArrayList<>(shadowData.getAllKeys())) {
                 try {
                     UUID uuid = UUID.fromString(uuidKey);
-                    if (found.contains(uuid)) continue;
                     Entity entity = level.getEntity(uuid);
-                    // 审查修 P2：存活判据用容器/字段事实（约定 14「死亡判定禁用可覆写的
-                    // isAlive」）。真实收益面（复查更正归因）：本方法判的是"影子数据里记录的
-                    // 目标是否还在"，而**恒 false 的 liveness 谎报型根本进不了影子数据**
-                    // （handleShadowKill 入口 :111 与 AOE 过滤 :366 都先用 isAlive() 早退）——
-                    // 故真正被旧写法误清的是"曾 isAlive=true、之后落到 0 血未移除且 deathTime==0"
-                    // 的幽灵态（旧判据 getHealth>0 为假 → 连续 2 周期判"不存在"→ 影子血量与
-                    // BossBar 被静默抹掉，玩家磨了半天的进度白费）。isFactuallyDead 不受 getHealth
-                    // 覆写影响（只看 isRemoved/deathTime），故保住该态；同域 afterPierceFallback 已同口径。
-                    // 已知边界（复查披露）：与 isAlive() 的差集还有"血量已回但 deathTime 残留
-                    // >0"的复活型形态——该类会被本判据清掉影子进度（极端形态，方向与"错误保留"
-                    // 相反，无泄漏风险）；条目另有 NBT_SP_END_TIME 硬过期兜底
                     if (entity instanceof LivingEntity living
-                        && !com.ayin90723.adventure_power.util.TrustedRead.isFactuallyDead(living)) {
-                        found.add(uuid);
-                    }
-                } catch (IllegalArgumentException ignored) {}
-            }
-        }
-        for (String uuidKey : new ArrayList<>(shadowData.getAllKeys())) {
-            try {
-                UUID uuid = UUID.fromString(uuidKey);
-                if (!found.contains(uuid)) {
-                    int missing = MISSING_TARGET_TICKS.getOrDefault(missingKey(attackerId, uuid), 0) + 1;
-                    if (missing >= 2) {
+                        && com.ayin90723.adventure_power.util.TrustedRead.isFactuallyDead(living)) {
                         shadowData.remove(uuidKey);
                         MISSING_TARGET_TICKS.remove(missingKey(attackerId, uuid));
                         removeShadowHPBossBarByUUID(uuidKey);
-                    } else {
-                        MISSING_TARGET_TICKS.put(missingKey(attackerId, uuid), missing);
                     }
-                } else {
-                    MISSING_TARGET_TICKS.remove(missingKey(attackerId, uuid));
-                }
-            } catch (IllegalArgumentException ignored) {}
+                } catch (IllegalArgumentException ignored) {}
+            }
         }
     }
 

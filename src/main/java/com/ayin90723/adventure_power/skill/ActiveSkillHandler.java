@@ -143,8 +143,12 @@ public class ActiveSkillHandler {
 
             var source = DamageUtil.createJudgment(level, player);
             float healthBefore = HealthUtil.getEffectiveHealth(target);
+            float absorptionBefore = target.getAbsorptionAmount();
             target.hurt(source, totalDamage);
-            float actualDealt = healthBefore - HealthUtil.getEffectiveHealth(target);
+            float healthAfter = HealthUtil.getEffectiveHealth(target);
+            float absorptionAfter = target.getAbsorptionAmount();
+            // 审查修 v1.4.9.10：判据纳入伤害吸收（同淬魂，与 PiercingGazeUtil 同口径）
+            float actualDealt = (healthBefore + absorptionBefore) - (healthAfter + absorptionAfter);
             target.invulnerableTime = 0;
 
             // v1.4.2：拦截判定容差量纲化（大血量目标读数 ulp 地板，同淬魂）
@@ -154,7 +158,10 @@ public class ActiveSkillHandler {
             // （= !isRemoved && getHealth>0）。新纳入"0 血未死"幽灵实体与"只覆写 isAlive、
             // getHealth 诚实"的谎报型；新排除"deathTime>0 且血>0"的复活/演出残留形态
             if (!TrustedRead.isFactuallyDead(target) && actualDealt < totalDamage - epsilon) {
-                float correctedHealth = Math.max(healthBefore - totalDamage, 0.0F);
+                // 审查修 v1.4.9.10：只补扣尚未落到血量上的差额（吸收已吃部分不重复扣）
+                float applied = Math.max(0.0F, actualDealt);
+                float remaining = Math.max(0.0F, totalDamage - applied);
+                float correctedHealth = Math.max(healthBefore - remaining, 0.0F);
                 // v1.4.3 二十轮：清盾前置已下沉引擎 execute 磨血分支统一处理（调用点零纪律）
                 // v1.4.2：五层引擎（磨血语义）--L3/L4 覆盖静态 Map/加密存储型高级 Boss；
                 // 全层失败退 raw（与原 setAllHealthLikeRaw 行为等价）

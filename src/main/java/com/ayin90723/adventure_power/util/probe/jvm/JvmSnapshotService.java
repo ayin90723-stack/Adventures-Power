@@ -31,9 +31,11 @@ import org.slf4j.LoggerFactory;
  *       平台前缀硬排除）——retransform 会让链上所有 {@code canRetransform=true} 的第三方
  *       transformer 重跑：对 MC 核心类，重跑=对方钩子在已注入字节码上二次叠层（对方
  *       transformer 无幂等标记时），虽非我们注入仍构成事实上的字节码变化，违反零修改
- *       承诺。mod 层类不在对方钩子的目标清单（javaagent 钩 MC 管线类才有意义），重跑
- *       全部短路返回 null，无叠层风险。GateAnalyzer 的分析对象（Boss mod 类）恰好全部
- *       落在 mod 层，覆盖无损；</li>
+ *       承诺。mod 层类通常不在 javaagent 目标清单，但不能保证——若有 agent 恰好也钩了
+ *       该 Boss mod 类，其 transformer 会在已变换字节上重跑（v1.4.9.10 实验证实
+ *       retransform 会重跑 canRetransform=true 的加载期 transformer），非幂等者存在
+ *       二次插桩风险。我们的 DUMP_ONLY 恒返回 null，不自造变化；若现场出现与某 agent
+ *       冲突，可关闭 {@code jvm_snapshot_enabled} 退回类路径读（零退化）。</li>
  *   <li>不 appendToBootstrapClassLoaderSearch、不改类可见性、不常驻 transformer
  *       （每次快照注册→dump→removeTransformer，用后即拆）。</li>
  * </ul>
@@ -72,6 +74,10 @@ public final class JvmSnapshotService {
 
     /** dump transformer 的当前请求集（快照调用栈内设置，调用结束清空；主线程串行）。 */
     private static final Set<String> PENDING = ConcurrentHashMap.newKeySet();
+
+    /** 审查修 v1.4.9.10：快照临界区锁——addTransformer/retransform/remove 必须原子，
+     *  否则并发快照会互相拆 transformer、PENDING 残留。 */
+    private static final Object SNAPSHOT_LOCK = new Object();
 
     /** dump-only transformer：请求集内类存字节码，其余/全部返回 null（零修改）。 */
     private static final ClassFileTransformer DUMP_ONLY = new ClassFileTransformer() {
@@ -138,13 +144,19 @@ public final class JvmSnapshotService {
             return null;
         }
         try {
-            PENDING.add(internal);
-            inst.addTransformer(DUMP_ONLY, true);
-            try {
-                inst.retransformClasses(cls);
-            } finally {
-                inst.removeTransformer(DUMP_ONLY);
-                PENDING.remove(internal);
+            synchronized (SNAPSHOT_LOCK) {
+                PENDING.add(internal);
+                inst.addTransformer(DUMP_ONLY, true);
+                try {
+                    inst.retransformClasses(cls);
+                } finally {
+                    inst.removeTransformer(DUMP_ONLY);
+                    PENDING.remove(internal);
+                }
+                // 审查修 v1.4.9.10：缓存上限（每类一份类字节；长服全量 Boss 类不应无界）
+                if (SNAPSHOTS.size() > 256) {
+                    SNAPSHOTS.clear();
+                }
             }
         } catch (Throwable t) {
             UNAVAILABLE.add(internal);

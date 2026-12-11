@@ -12,6 +12,7 @@ import com.ayin90723.adventure_power.util.HealthUtil;
 import com.ayin90723.adventure_power.util.MilestoneRegistry;
 import com.ayin90723.adventure_power.util.PersistentDataKeys;
 import com.ayin90723.adventure_power.util.SyncUtil;
+import com.ayin90723.adventure_power.util.TrustedRead;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
@@ -69,6 +70,11 @@ public class AdventurePowerCommand {
 
     /** /ap die 待恢复能力表：uuid → 三防御能力旧态 [true_health, reject_manip, death_defy]。 */
     private static final Map<UUID, boolean[]> DIE_PENDING_RESTORE = new ConcurrentHashMap<>();
+
+    /** 在途条目的登记时刻（gameTime）：区分"同 tick 连发"与"上次被拦截后残留"——
+     *  后者超过 200 tick 视为陈旧，允许再次执行（审查修 v1.4.9.10：否则一次被取消的
+     *  /ap die 会让逃生指令永久早退，只能重登）。 */
+    private static final Map<UUID, Long> DIE_PENDING_AT = new ConcurrentHashMap<>();
 
     /**
      * /ap die 观察哨记录（七轮后补）：本轮指令触发的 LivingDeathEvent 被第三方 cancel。
@@ -181,13 +187,30 @@ public class AdventurePowerCommand {
         // 在该核心受困场景不可达（逃生指令的宗旨反被破坏）；拉锯中实体仍在，
         // isRemoved=false → 指令可执行。已死（已移除）时直接 return 且**不移除**条目
         // ——交给 onPlayerRespawnRestore 在重生时恢复
-        if (player.isRemoved()) {
+        // 审查修 v1.4.9.10：早退判据由 isRemoved 单一判据扩为「死亡事实」两判——
+        // ① TrustedRead.isFactuallyDead（容器事实 isRemoved || deathTime>0，与击杀链同源；
+        //    die() 到 tickDeath 置 deathTime≥20 后 remove(KILLED) 之间有近 1 秒窗口
+        //    isRemoved 恒 false，同 tick 连发（命令方块/schedule function）的第二次正是
+        //    落在这段窗口里：先走下方 stale 恢复把死亡动画中的玩家"复活"（backup>0），
+        //    再 setHealth(0)+die() 二次 → 二次死亡广播/二次掉落）
+        // ② DIE_PENDING_RESTORE 含本 UUID（本次 /ap die 已开跑；同 tick 时 deathTime 尚未
+        //    开始累加，只能靠在途条目识别）
+        // 判据仍不依赖血量：vp 零血拉锯期 getHealth 被真血读层架空为 backup>0 →
+        // isDeadOrDying=false → TrueHealth 自检把 deathTime 归零，逃生指令照常可达
+        Long pendingAt = DIE_PENDING_AT.get(uuid);
+        boolean inFlight = pendingAt != null
+            && player.level().getGameTime() - pendingAt < 200L;
+        if (TrustedRead.isFactuallyDead(player) || inFlight) {
             return 1;
         }
 
         // 入口防重：同一实体已有待恢复条目（上次 /ap die 未走完重生流程）——先按旧条目
         // 恢复能力再继续，防旧态被覆盖丢失（能力保持关闭、玩家无法自动恢复）
+        // 审查修 v1.4.9.10：上方入口早退已含 containsKey —— 本分支实际不可达，保留为
+        // 防御性死代码（若日后放宽入口判据，此处的旧态恢复仍是必需的，勿删）
         boolean[] stale = DIE_PENDING_RESTORE.remove(uuid);
+        DIE_PENDING_AT.remove(uuid);
+        DIE_EVENT_CANCELLED.remove(uuid);
         if (stale != null) {
             AdventureProgressCapability.getAdventureProgress(player).ifPresent(progress -> {
                 restoreAbility(progress, AbilityIds.TRUE_HEALTH, stale[0]);
@@ -200,16 +223,20 @@ public class AdventurePowerCommand {
 
         var progressOpt = AdventureProgressCapability.getAdventureProgress(player);
         boolean suspended = false;
+        // 审查修 v1.4.9.10：三能力旧态提到外层——条目登记下移到 isPresent 块之后（见下），
+        // 使其不再受"至少一项被挂起"限制
+        boolean th = false;
+        boolean rm = false;
+        boolean dd = false;
         if (progressOpt.isPresent()) {
             IAdventureProgress progress = progressOpt.get();
-            boolean th = progress.isAbilityEnabled(AbilityIds.TRUE_HEALTH);
-            boolean rm = progress.isAbilityEnabled(AbilityIds.REJECT_MANIP);
-            boolean dd = progress.isAbilityEnabled(AbilityIds.DEATH_DEFY);
+            th = progress.isAbilityEnabled(AbilityIds.TRUE_HEALTH);
+            rm = progress.isAbilityEnabled(AbilityIds.REJECT_MANIP);
+            dd = progress.isAbilityEnabled(AbilityIds.DEATH_DEFY);
             if (th || rm || dd) {
                 if (th) progress.toggleAbility(AbilityIds.TRUE_HEALTH);
                 if (rm) progress.toggleAbility(AbilityIds.REJECT_MANIP);
                 if (dd) progress.toggleAbility(AbilityIds.DEATH_DEFY);
-                DIE_PENDING_RESTORE.put(uuid, new boolean[]{th, rm, dd});
                 SyncUtil.syncCapabilityToPersistent(player, progress);
                 // [审查修 v1.4.9.8] 补客户端同步（依据 docs/review/v1.4.9.7/13-verify-event.md
                 // 原 #7：本条原报告的"登出丢弃即静默失效"被降级为 P2——"保持关闭"是设计内行为
@@ -221,6 +248,12 @@ public class AdventurePowerCommand {
                 suspended = true;
             }
         }
+        // 审查修 v1.4.9.10：条目无条件登记（原仅在 th||rm||dd 时登记）——该表同时充当
+        // "/ap die 已开跑"在途标记，供入口早退拦同 tick 连发；无三能力时旧实现不留条目，
+        // 第二次调用仍会 setHealth(0)+die() 二次广播/二次掉落。th/rm/dd 全 false 的条目
+        // 对恢复路径无副作用（restoreAbility 对 wasEnabled=false 恒不动）
+        DIE_PENDING_RESTORE.put(uuid, new boolean[]{th, rm, dd});
+        DIE_PENDING_AT.put(uuid, player.level().getGameTime());
         if (suspended) {
             // 中断流程提示（计划 2.6 步骤 4）：登出/重启打断流程则能力保持关闭态，
             // P 面板可见、可手动恢复
@@ -266,6 +299,7 @@ public class AdventurePowerCommand {
      */
     private static void compensateDieIntercept(ServerPlayer player) {
         boolean[] saved = DIE_PENDING_RESTORE.remove(player.getUUID());
+        DIE_PENDING_AT.remove(player.getUUID());
         AdventureProgressCapability.getAdventureProgress(player).ifPresent(progress -> {
             restoreAbility(progress, AbilityIds.TRUE_HEALTH, saved != null && saved[0]);
             restoreAbility(progress, AbilityIds.REJECT_MANIP, saved != null && saved[1]);
@@ -308,6 +342,7 @@ public class AdventurePowerCommand {
         if (!(event.getEntity() instanceof ServerPlayer player)) return;
         if (player.level().isClientSide()) return;
         boolean[] saved = DIE_PENDING_RESTORE.remove(player.getUUID());
+        DIE_PENDING_AT.remove(player.getUUID());
         if (saved == null) return;
         AdventureProgressCapability.getAdventureProgress(player).ifPresent(progress -> {
             restoreAbility(progress, AbilityIds.TRUE_HEALTH, saved[0]);
@@ -323,6 +358,7 @@ public class AdventurePowerCommand {
     public static void onLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
         UUID uuid = event.getEntity().getUUID();
         DIE_PENDING_RESTORE.remove(uuid);
+        DIE_PENDING_AT.remove(uuid);
         DIE_EVENT_CANCELLED.remove(uuid);
     }
 

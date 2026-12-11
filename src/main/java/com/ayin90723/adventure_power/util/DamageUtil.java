@@ -53,6 +53,22 @@ public class DamageUtil {
      * @return true 表示是模组内部伤害
      */
     public static boolean isInternalSource(DamageSource source) {
+        // 审查修 v1.4.9.10：优先按伤害类型的注册键判定（namespace=adventure_power 且 path 是
+        // 三个内部类型之一）——message_id 只是可被任意数据包/第三方 damage_type 复用的显示字符串，
+        // 旧写法会把别人的同名 message_id 误认成模组内部伤害（进而跳过淬魂/嗜血/影杀结算）
+        Holder<DamageType> typeHolder = source.typeHolder();
+        if (typeHolder != null) {
+            ResourceKey<DamageType> typeKey = typeHolder.unwrapKey().orElse(null);
+            if (typeKey != null) {
+                ResourceLocation id = typeKey.location();
+                if (!"adventure_power".equals(id.getNamespace())) {
+                    return false;
+                }
+                String path = id.getPath();
+                return "soul_strike".equals(path) || "judgment".equals(path) || "shadow_kill".equals(path);
+            }
+        }
+        // 取不到注册键（内联 Holder 等）时回退 message_id 比较（兼容旧行为）；
         // 比较的是 damage_type 的 message_id，与能力 ID 同名但语义不同——保持字面量
         // （若改用 AbilityIds.SHADOW_KILL，重命名能力 ID 会静默破坏内部源识别）
         String msgId = source.getMsgId();
@@ -69,7 +85,7 @@ public class DamageUtil {
      * {@code registryAccess} 缓存 {@code Holder}，后续调用直接复用。
      * <p>
      * <b>已知边界</b>（v1.4.0 注释）：/reload 重建 dynamic registry 后旧 Holder
-     * 仍引用旧条目——判定入口 {@link #isInternalSource} 走 message_id 字符串完全
+     * 仍引用旧条目——判定入口 {@link #isInternalSource} 按伤害类型注册键判定，同样
      * 不受影响；仅数据包覆盖本模组 damage_type 的 exhaustion 等字段时 /reload
      * 后不生效（无实际影响，保持缓存避免热路径查 registry）。
      *

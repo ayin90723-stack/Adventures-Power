@@ -61,6 +61,13 @@ public final class AttributeBonusUtil {
         return false;
     }
 
+    /** 审查修 v1.4.9.10：每个 AttributeInstance 只迁移一次——原实现每 tick 用"数值巧合"
+     *  判据反复写 baseValue，第三方模组以 base 写入的同名加成撞值（如 +2 心=24）时会被
+     *  周期性抹掉。弱 key：实例随玩家属性表回收；activeBonus≤0 时不入集合（等能力生效后再试）。 */
+    private static final java.util.Set<AttributeInstance> MIGRATED =
+        java.util.Collections.newSetFromMap(
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>()));
+
     /**
      * 旧版（v1.4.3 及之前）base 加成残留迁移。
      * <p>
@@ -87,6 +94,7 @@ public final class AttributeBonusUtil {
             }
             return;
         }
+        if (!MIGRATED.add(inst)) return;
         double base = inst.getBaseValue();
         double def = inst.getAttribute().getDefaultValue();
         if (Math.abs(base - def) > EPSILON

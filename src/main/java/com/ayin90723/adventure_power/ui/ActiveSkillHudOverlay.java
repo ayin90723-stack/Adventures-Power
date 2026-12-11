@@ -30,6 +30,19 @@ public class ActiveSkillHudOverlay {
     private static final Component JUDGMENT_LABEL = Component.translatable("skill.adventure_power.judgment");
     private static final Component SANCTUARY_LABEL = Component.translatable("skill.adventure_power.sanctuary");
     private static final Component READY_LABEL = Component.translatable("skill.adventure_power.ready");
+
+    // 审查修 v1.4.9.10（C2）：冷却秒数文本缓存——原实现每帧对整个技能行做字符串拼接：
+    // 剩余秒数（整数秒）不变时复用上一帧的 " [Ns]" 后缀，秒数变化才重建；显示结果不变。
+    // 审判/庇护各一份（行内容不同，不能共用）。
+    private static final CdSuffixCache JUDGMENT_CD_CACHE = new CdSuffixCache();
+    private static final CdSuffixCache SANCTUARY_CD_CACHE = new CdSuffixCache();
+
+    /** 单行冷却后缀缓存（秒数 + 对应后缀字符串） */
+    private static final class CdSuffixCache {
+        int seconds = Integer.MIN_VALUE;
+        String suffix = "";
+    }
+
     /** 上次切换的游戏时间 */
     private static long lastSwitchTime = -SWITCH_DISPLAY_TICKS;
     /** 上次渲染时所在的 level（进入新世界后重置切换标记，防止上一世界残留的
@@ -73,17 +86,18 @@ public class ActiveSkillHudOverlay {
 
         // 审判行
         renderSkillRow(graphics, mc, x, y,
-            JUDGMENT_LABEL,
+            JUDGMENT_LABEL, JUDGMENT_CD_CACHE,
             judgmentCd, currentTime, ClientHudDataCache.activeSkillIndex == 0);
 
         // 庇护行
         renderSkillRow(graphics, mc, x, y + 14,
-            SANCTUARY_LABEL,
+            SANCTUARY_LABEL, SANCTUARY_CD_CACHE,
             sanctuaryCd, currentTime, ClientHudDataCache.activeSkillIndex == 1);
     }
 
     private static void renderSkillRow(GuiGraphics graphics, Minecraft mc, int x, int y,
-                                        Component name, long cdEnd, long currentTime, boolean selected) {
+                                        Component name, CdSuffixCache cdCache,
+                                        long cdEnd, long currentTime, boolean selected) {
         String prefix = selected ? "> " : "  ";
         boolean onCooldown = cdEnd > 0 && currentTime < cdEnd;
         int remainingTicks = onCooldown ? (int) (cdEnd - currentTime) : 0;
@@ -92,7 +106,12 @@ public class ActiveSkillHudOverlay {
 
         String text;
         if (onCooldown) {
-            text = prefix + name.getString() + " [" + remainingSeconds + "s]";
+            // 审查修 v1.4.9.10（C2）：按剩余秒数整数缓存后缀，同一秒内的每帧零重建
+            if (cdCache.seconds != remainingSeconds) {
+                cdCache.seconds = remainingSeconds;
+                cdCache.suffix = " [" + remainingSeconds + "s]";
+            }
+            text = prefix + name.getString() + cdCache.suffix;
         } else {
             text = prefix + name.getString() + " " + READY_LABEL.getString();
         }
