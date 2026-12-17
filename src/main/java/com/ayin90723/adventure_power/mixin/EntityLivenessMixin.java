@@ -38,8 +38,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * 条件永不成立，已改为经 {@link EntityFieldsAccessor} 直读 {@code removalReason}
  * 字段（见 TrueHealthMixin 自检①）。
  * <p>
- * <b>门禁</b>：仅服务端 + 真血激活 + 备份血量 > 0 时强制 false；正常死亡
- * （backup ≤ 0，已同步为 0）放行原版判定，死亡流程正常推进。
+ * <b>门禁</b>：仅服务端 + 真血激活 + 备份血量为正有限值（{@code backup > 0 && Float.isFinite(backup)}）
+ * 时强制 false；正常死亡（backup ≤ 0，已同步为 0）放行原版判定，死亡流程正常推进；
+ * NaN/±Inf 备份属外部污染，不算有效保护（审查修 P2-22/DEF-07，+Inf 会骗过单独的 {@code > 0}）。
  */
 @Mixin(value = Entity.class, priority = 10000)
 public abstract class EntityLivenessMixin {
@@ -81,14 +82,15 @@ public abstract class EntityLivenessMixin {
         Entity self = (Entity) (Object) this;
         IAdventureProgress progress = gatedProgress(self);
         if (progress == null) return;
-        if (progress.getBackupHealth() > 0.0F) {
+        float backup = progress.getBackupHealth();
+        if (backup > 0.0F && Float.isFinite(backup)) {
             if (debugLog()) {
                 long tick = self.level() != null ? self.level().getGameTime() : 0L;
                 Long last = LAST_LOGGED_TICK.get(self);
                 if (last == null || last.longValue() != tick) {
                     LAST_LOGGED_TICK.put(self, tick);
                     DebugLog.trueHealth("[MME-TrueHealth] isRemoved() 强制 false（容器抹除防线）" +
-                        " backup=" + progress.getBackupHealth());
+                        " backup=" + backup);
                 }
             }
             cir.setReturnValue(false);

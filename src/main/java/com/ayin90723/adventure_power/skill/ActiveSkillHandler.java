@@ -154,14 +154,20 @@ public class ActiveSkillHandler {
             // v1.4.2：拦截判定容差量纲化（大血量目标读数 ulp 地板，同淬魂）
             float epsilon = ProbeScales.interceptTolerance(totalDamage, healthBefore);
             // 审查修（判据收束，约定 14）：与淬魂兜底同款——存活判定用容器/字段事实
-            // （isFactuallyDead = isRemoved || deathTime>0），不用可被覆写谎报的 isAlive()
-            // （= !isRemoved && getHealth>0）。新纳入"0 血未死"幽灵实体与"只覆写 isAlive、
-            // getHealth 诚实"的谎报型；新排除"deathTime>0 且血>0"的复活/演出残留形态
-            if (!TrustedRead.isFactuallyDead(target) && actualDealt < totalDamage - epsilon) {
+            // （isFactuallyDead = isRemoved || dead 字段 || deathTime>0），不用可被覆写谎报的 isAlive()。
+            // 审查修 v1.4.9.11（F-01/CMB-01）：另显式排除 dead 字段与 healthAfter<=0——hurt 内
+            // die() 已执行或血量已归零的致死一击绝不进入直写，防止把刚死目标写回正血/二次死亡；
+            // 未致死但被限伤/拦截的路径照常补足未落地差额。
+            boolean deathProcessed = healthAfter <= 0.0F
+                || ((com.ayin90723.adventure_power.mixin.LivingEntityFieldsAccessor) target).adventure_power$isDead();
+            if (!deathProcessed && !TrustedRead.isFactuallyDead(target) && actualDealt < totalDamage - epsilon) {
                 // 审查修 v1.4.9.10：只补扣尚未落到血量上的差额（吸收已吃部分不重复扣）
+                // 审查修 v1.4.9.11（F-01）：基数取 hurt 之后的 healthAfter——actualDealt 已含
+                // 已落地的血量伤害，从 healthBefore 起算会重复扣已落地部分（致死时写回正血，
+                // 部分限伤时甚至治疗）；只补完全未落地差额且绝不高于当前血量。
                 float applied = Math.max(0.0F, actualDealt);
                 float remaining = Math.max(0.0F, totalDamage - applied);
-                float correctedHealth = Math.max(healthBefore - remaining, 0.0F);
+                float correctedHealth = Math.max(0.0F, healthAfter - remaining);
                 // v1.4.3 二十轮：清盾前置已下沉引擎 execute 磨血分支统一处理（调用点零纪律）
                 // v1.4.2：五层引擎（磨血语义）--L3/L4 覆盖静态 Map/加密存储型高级 Boss；
                 // 全层失败退 raw（与原 setAllHealthLikeRaw 行为等价）

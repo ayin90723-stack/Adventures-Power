@@ -58,10 +58,11 @@ public class CombatAbilityHandler {
     private static final Map<Entity, Long> PIERCING_GAZE_NO_IFRAME_END =
         java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
-    /** 攻击方能力同 tick 结算去重表：(attacker:target) 同 tick 只结算一次。
-     *  防破敌之眼穿透三连的双重 post（手动 postHurtEvent + actuallyHurt 内
-     *  ForgeHooks.onLivingHurt 二次 post）导致淬魂/影杀/禁疗/嗜血同 tick 双结算；
-     *  ServerTickEvent END 每 tick 清空（与影杀 SHADOW_KILL_TICKED 同生命周期）。
+    /** 攻击方能力同 tick 结算去重表：v1.4.9.11 起统一使用带伤害源身份的三参键
+     *  (attacker:target:identityHashCode(source))，同一 source 的穿透双 post 只结算一次，
+     *  同 tick 不同 source 的真实多段命中各自结算。防破敌之眼穿透三连的双重 post
+     *  导致淬魂/影杀/禁疗/嗜血同 tick 双结算；ServerTickEvent END 每 tick 清空
+     *  （与影杀 SHADOW_KILL_TICKED 同生命周期）。
      *  v1.4.0：嗜血改走 {@link #tryMarkLifestealTick} 独立前缀 key——本表被
      *  CombatAbilityHandler（NORMAL 优先级）对任意玩家攻击者无条件先占位，
      *  共享 key 会让 LOW 优先级的嗜血监听器永远被跳过（v1.3.5 引入的失效 bug） */
@@ -83,9 +84,13 @@ public class CombatAbilityHandler {
     }
 
     /** 嗜血专用同 tick 去重（v1.4.0 新增）：独立前缀 key，与攻击方能力组不互斥——
-     *  只防嗜血自身在穿透三连的双重 post 下同 tick 双吸血 */
-    public static boolean tryMarkLifestealTick(Player attacker, LivingEntity target) {
-        return COMBAT_TICK_DEDUP.add("lifesteal:" + attacker.getUUID() + ":" + target.getUUID());
+     *  只防嗜血自身在穿透三连的双重 post 下同 tick 双吸血。
+     *  审查修 v1.4.9.11：key 追加 DamageSource 身份（与 {@link #tryMarkCombatTick} 三参键同款），
+     *  同 tick 第二发不同 source 的真实命中不再被吞。 */
+    public static boolean tryMarkLifestealTick(Player attacker, LivingEntity target,
+                                               net.minecraft.world.damagesource.DamageSource source) {
+        int srcId = source == null ? 0 : System.identityHashCode(source);
+        return COMBAT_TICK_DEDUP.add("lifesteal:" + attacker.getUUID() + ":" + target.getUUID() + ":" + srcId);
     }
 
     /** 每 tick 清空去重表（tick 末，跨 tick 的攻击不受影响） */
@@ -146,7 +151,13 @@ public class CombatAbilityHandler {
 
         // 受伤方能力仅处理未取消的事件
         if (!event.isCanceled()) {
-            handleHealingBlockVuln(event, target);
+            // 审查修 v1.4.9.11（CMB-02）：穿透三连的手动预览事件只用于按 max 合并第三方
+            // 加伤/限伤（随后同一 source 会由 actuallyHurt 内 ForgeHooks.onLivingHurt 的真实
+            // 事件统一结算），本模组防御方觉醒禁疗易伤只在真实事件应用一次——否则同一命中
+            // 会被乘两次（1.2× → 1.44×）。补偿性补发事件（非预览）仍照常应用一次。
+            if (!PiercingGazeUtil.isHurtEventPreview(event)) {
+                handleHealingBlockVuln(event, target);
+            }
             handleDamageResist(event, target);
         }
 
@@ -158,8 +169,8 @@ public class CombatAbilityHandler {
             // 被其他模组 cancel 的伤害（否定类机制）不再强行结算
             if (event.isCanceled()) return;
             // 同 tick 去重（淬魂/影杀/禁疗/嗜血共享）：穿透三连的手动 post + actuallyHurt 内
-            // ForgeHooks 二次 post 会让攻击方能力同 tick 双结算——按 (attacker, target)
-            // 同 tick 只结算一次（影杀内部另有 SHADOW_KILL_TICKED 双保险）。
+            // ForgeHooks 二次 post 会让攻击方能力同 tick 双结算——按 (attacker, target, source 身份)
+            // 同 tick 只结算一次（影杀内部 SHADOW_KILL_TICKED 用同款三参键作双保险）。
             // 放在 progress 门禁之后：非冒险者每次命中无需写去重集合（纯微优化，语义不变）
             var progress = AdventureProgressCapability.getAdventureProgress(attacker).orElse(null);
             if (progress == null) return;
@@ -295,22 +306,25 @@ public class CombatAbilityHandler {
         // 就让它未生效，不做直写补刀）
         float epsilon = ProbeScales.interceptTolerance(extraDamage, healthBefore);
         // 审查修（判据收束，约定 14）：存活判定用容器/字段事实，不用可覆写的 isAlive()。
-        // isAlive() = !isRemoved() && getHealth() > 0；isFactuallyDead = isRemoved() || deathTime>0。
-        // 两向差异（均须知悉）：
-        //  · 新纳入：{未移除, deathTime==0, getHealth<=0}——"0 血未死"幽灵实体（旧判据判死而跳过
-        //    兜底；新判据进去写 0，致死收尾由**外层 hurt 尾部 die / 穿透三连收口**负责——
-        //    本分支的 correctedHealth<=0 只做受击闪烁清零与击杀归属补偿，**不调** DeathFinalizer
-        //    [淬魂兜底写在管线内，直调会双发 LivingDeathEvent]）；以及**只覆写 isAlive
-        //    而 getHealth 诚实**的谎报型（这是本改动的真实收益面——注意若对手连 getHealth 也谎报成 0，
-        //    则 healthBefore 本身被污染，本条收益有限，真正的读侧护栏是 getHealthDirect/真血）
-        //  · 新排除：{未移除, deathTime>0, getHealth>0}（复活/演出残留，旧判据会进兜底、新判据跳过）
-        if (!pvpBranch && !TrustedRead.isFactuallyDead(target) && actualDealt < extraDamage - epsilon) {
-            // 审查修 v1.4.9.10：只补扣"尚未落到血量上的差额"（吸收已吃掉的部分不再重复扣）
+        // isFactuallyDead = isRemoved || dead 字段（fix-a2 起纳入）|| deathTime>0。
+        // 审查修 v1.4.9.11（F-01/CMB-01）：本兜底另显式排除 dead 字段与 healthAfter<=0——
+        // hurt 内 die() 已执行（dead=true、deathTime==0、尚未移除）或血量已归零的致死一击
+        // 绝不进入直写：否则会把刚死目标写回正血（dead=true/health>0 的活死人，甚至触发二次
+        // die/双发死亡事件）。“0 血未死/假死型但伤害未致死（healthAfter>0 且 dead=false）”及
+        // 血量已降但未死、仅被限伤的拦截路径照常由兜底补足差额。
+        boolean deathProcessed = healthAfter <= 0.0F
+            || ((com.ayin90723.adventure_power.mixin.LivingEntityFieldsAccessor) target).adventure_power$isDead();
+        if (!pvpBranch && !deathProcessed && !TrustedRead.isFactuallyDead(target)
+            && actualDealt < extraDamage - epsilon) {
+            // 审查修 v1.4.9.10：只补扣"尚未落到血量上的差额"（吸收已吃掉的部分不再重复扣）。
+            // 审查修 v1.4.9.11（F-01）：基数必须是 hurt 之后的 healthAfter——actualDealt 已含
+            // 已落地的血量伤害 (healthBefore-healthAfter)，从 healthBefore 起算会重复扣已落地
+            // 部分（致死时把目标写回正血，部分限伤时甚至治疗）。只补完全未落地的差额且绝不高于当前血量。
             float applied = Math.max(0.0F, actualDealt);
             float remaining = Math.max(0.0F, extraDamage - applied);
-            float correctedHealth = Math.max(healthBefore - remaining, 0.0F);
-            DebugLog.soulQuench("[淬魂] 兜底直写: hp {} → {}（hurt 被拦截/限伤，实际仅扣 {}）",
-                healthBefore, correctedHealth, actualDealt);
+            float correctedHealth = Math.max(0.0F, healthAfter - remaining);
+            DebugLog.soulQuench("[淬魂] 兜底直写: hp {} → {}（hurt 被拦截/限伤，实际扣 {}，未落地差额 {}）",
+                healthAfter, correctedHealth, actualDealt, remaining);
             // 五层引擎：L1 通用 setter → L2 对象图插针 → L3 类静态容器 → 封存补探 → exhausted
             // （L0 hurt 已由上方完成并判定拦截；设计文档 docs/quench-upgrade-proposal.md）
             BloodWriteEngine.execute(target, correctedHealth, DebugLog.EngineCaller.SOUL_QUENCH);
@@ -383,7 +397,9 @@ public class CombatAbilityHandler {
         }
     }
 
-    /** 禁疗之触觉醒易伤：被禁疗标记的目标受伤 +X%（与禁疗同期到期） */
+    /** 禁疗之触觉醒易伤：被禁疗标记的目标受伤 +X%（与禁疗同期到期）。
+     *  审查修 v1.4.9.11：穿透三连的手动预览事件（{@link PiercingGazeUtil#isHurtEventPreview(LivingHurtEvent)}）
+     *  不调用本方法，只有真正结算伤害的事件应用一次。 */
     private static void handleHealingBlockVuln(LivingHurtEvent event, LivingEntity target) {
         Long endTime = HealingBlockEffect.getVulnEnd(target);
         if (endTime == null) return;

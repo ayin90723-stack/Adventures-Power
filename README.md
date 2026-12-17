@@ -45,12 +45,12 @@
 
 ### 冒险饰品：旅程的见证者
 
-首次登录时自动获得 **「冒险的开始」**，佩戴在 Curios 身体栏位。佩戴后激活冒险者身份，通过 P 键统一面板（冒险进度标签）或饰品 tooltip 查看里程碑进度与已解锁能力。
+首次登录时自动获得 **「冒险的开始」**，直接放入背包（背包满时掉落在脚下）；可装备到 Curios 身体栏位。只要饰品位于背包、盔甲、副手或 Curios 栏位中即视为持有并自动激活冒险者身份，通过 P 键统一面板（冒险进度标签）或饰品 tooltip 查看里程碑进度与已解锁能力。
 
 ```
 玩家首次登录
   ↓
-自动获得「冒险的开始」→ 佩戴后激活冒险者身份
+自动获得「冒险的开始」→ 放入背包并持有即激活冒险者身份（可装备到 Curios 身体栏位）
   ↓
 逐步完成 10 个里程碑（任意顺序，P 键面板查看进度）
   ↓
@@ -153,7 +153,7 @@
 
 1. 安装 Minecraft Forge 1.20.1
 2. 下载并安装 [Curios API](https://www.curseforge.com/minecraft/mc-mods/curios)（5.14.1+）
-3. 将 `adventure_power-1.4.9.10.jar` 放入 `mods` 文件夹
+3. 将 `adventure_power-1.4.9.11.jar` 放入 `mods` 文件夹
 4. 启动游戏，进入世界后自动获得「冒险的开始」
 
 ## 从源码构建
@@ -162,13 +162,20 @@
 git clone https://github.com/ayin90723-stack/Adventures-Power.git
 cd Adventures-Power
 ./gradlew build -x test
-# 构件：build/libs/adventure_power-1.4.9.10.jar
+# 构件：build/libs/adventure_power-1.4.9.11.jar
 ```
 
 **要求**：JDK 17，Curios API（通过 CurseMaven 自动拉取，见 `build.gradle`）。
 
-<!-- 审查修 v1.4.9.10：补本机代理前提说明 -->
-**代理提示**：`gradle.properties` 中的代理指向本机 Clash Verge（`127.0.0.1:7897`）；移植到其它机器请删除那四行代理配置，或改用 `-Dhttp.proxyHost=...` 传参。
+**代理提示**：仓库默认**不配置代理**，无代理环境的机器可直接按上方命令构建。如需经代理访问 Maven/CurseMaven，请显式传入 JVM 系统属性（不要在本仓库的 `gradle.properties` 中写死本机代理）：
+
+```bash
+./gradlew build -x test \
+  -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 \
+  -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897
+```
+
+也可设置环境变量 `GRADLE_OPTS`（如 PowerShell：`$env:GRADLE_OPTS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897"`），或写入本机 `~/.gradle/gradle.properties`（`systemProp.http.proxyHost` / `systemProp.http.proxyPort` 及对应 `https` 键）。示例中的主机与端口请按实际代理替换。
 
 ## 配置文件
 
@@ -210,8 +217,7 @@ A: 通过数据包覆盖 `data/adventure_power/adventure_power/milestones.json` 
 >
 > — 冒险的终点
 
-<!-- 审查修 v1.4.9.10：版本号三处（安装/构件/版本）同步 gradle.properties 的 mod_version=1.4.9.10 -->
 **作者**：[ayin90723-stack](https://github.com/ayin90723-stack)  
-**版本**：v1.4.9.10  
+**版本**：v1.4.9.11
 **游戏版本**：Minecraft 1.20.1  
 **开源协议**：MIT

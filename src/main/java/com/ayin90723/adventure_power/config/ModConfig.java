@@ -500,8 +500,9 @@ public class ModConfig {
 
         BUILDER.push("全视之眼");
         ALL_SEEING_NIGHT_VISION_DURATION = BUILDER.comment("夜视刷新时长（tick，循环刷新保持常驻；默认2400=2分钟。"
-            + "注意：原版夜视剩余<200tick（10秒）时画面会闪烁，刷新阈值自适应 min(400, max(200, 本值-200))——"
-            + "本值高于400时在剩余400tick刷新，低于400时在剩余200tick刷新（间隔=本值-200），均远离闪烁线）")
+            + "注意：原版夜视剩余<200tick（10秒）时画面会闪烁。刷新阈值自适应：本值>200时 refreshAt=min(400, max(200, 本值-200))"
+            + "（本值2400默认在剩余400tick刷新；本值200~400时在剩余200tick刷新，间隔=本值-200，均远离闪烁线）；"
+            + "本值≤200无法避免闪烁（启动一次性告警），refreshAt=max(1, 本值/2) 半程刷新避免每tick重建发包）")
             .defineInRange("all_seeing_night_vision_duration", 2400, 60, 24000);
         BUILDER.pop();
 
@@ -642,7 +643,7 @@ public class ModConfig {
             .define("gate_oracle_enabled", true);
         GATE_ORACLE_KILL_TOOL_ENABLED = BUILDER.comment("GateOracle·KILL_TOOL 击杀工具反推：从目标 hurt/die 覆写反推其自己的静态击杀工具并反射调用（唯一实体作用域参数签名闸+调用点常量实参回放+双条件死亡验证，despawn 型不采用）——目标自清含其注册表/复活列表=真死。本末起源 KILL_TOOL 实测通过后默认开启")
             .define("gate_oracle_kill_tool_enabled", true);
-        GATE_ORACLE_WAIT_TICKS = BUILDER.comment("GateOracle 轮询型有界等待窗口（tick）：许可静默写入后等待 Boss 自身 tick 消费（写完留着+看门狗，超时降级响写→同栈 die→处决兜底）；禁疗终局复验共用本窗口（归零放行后观察 die 结果的看门狗）；死亡判据钥匙（v1.4.9）共用本窗口——判据翻死后等 Boss 自身死亡序列接管，窗口末无硬证据回滚钥匙退原梯；tick 延迟耦合型 Boss 可调大")
+        GATE_ORACLE_WAIT_TICKS = BUILDER.comment("GateOracle 有界等待窗口（tick，由 PendingVerifyRegistry 驱动）：当前梯级为 resolved 快路径（KILL_TOOL/DEATH_KEY/INLINE_DIE）→ DEATH_KEY 死亡判据钥匙（写钥匙+读回验证，窗口末硬证据成立才成功，否则回滚退原梯）→ runLadderTail（KILL_TOOL → deathSequence 触发 → 裸 die 基线 → EXEC_COMBO 单候选因果试探 → 同栈 die 兜底）；窗口用于等 Boss 自身 tick 完成死亡流程/演出，等待类型含基线/候选诊断、EXEC_COMBO 单候选与死亡判据钥匙；禁疗终局复验共用本窗口（归零放行后观察 die 结果）；tick 延迟耦合型 Boss 可调大")
             .defineInRange("gate_oracle_wait_ticks", 10, 2, 200);
         GATE_ORACLE_DEATH_KEY_ENABLED = BUILDER.comment("GateOracle·死亡判据钥匙（v1.4.9 第三部分）：静态反推死亡判据的编解码函数并直接写钥匙——对「死亡态藏在位打包字段」型 Boss（isDeadOrDying 覆写 = decoder(this.field) 形式），行为学试探可能永远猜不中编码，静态反推却能拿到确切的 encoder/decoder 配对。钥匙只翻判据不执行击杀（挂窗口等 Boss 自身逻辑接管）；codec 读回验证不过即回滚（防配对误判写坏字段）；超时回滚零残留退原梯。纯反射写字段+读回验证，激进性低于 KILL_TOOL（定序在其之前）")
             .define("gate_oracle_death_key_enabled", true);

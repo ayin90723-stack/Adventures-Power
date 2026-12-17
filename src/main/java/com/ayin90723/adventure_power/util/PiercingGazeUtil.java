@@ -19,6 +19,8 @@ import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.entity.living.LivingHurtEvent;
 import com.ayin90723.adventure_power.util.probe.BloodWriteEngine;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Map;
 import java.util.WeakHashMap;
 
@@ -99,6 +101,44 @@ public final class PiercingGazeUtil {
     /** Layer 0/0.5（interceptAttackHurt）当前 hurt 调用链深度：入口自增、finally 还原。
      *  只用于判断"当前 hurt 是否处在一层 attack 调用链内"（跨 tick 恒 0，不参与判定） */
     private static final ThreadLocal<Integer> HURT_INTERCEPT_DEPTH = ThreadLocal.withInitial(() -> 0);
+
+    /** 审查修 v1.4.9.11（CMB-05）：interceptAttackHurt 调用链的“已扣血提交”帧：记录本层
+     *  目标（只允许该目标的 Layer 2 情况 A 置位，防调用链内第三方直接 hurt 他者污染）与本层
+     *  committed 标记（与 doInterceptAttackHurt 共用同一 boolean[1]）。 */
+    private record HurtCommitFrame(LivingEntity target, boolean[] committed) {}
+
+    /** interceptAttackHurt 调用链的提交帧栈：每层入口压栈、finally 弹栈，最外层清空——
+     *  嵌套攻击互不污染；Layer 2 情况 A 在真正调用 actuallyHurt 之前经
+     *  {@link #markHurtDamageCommitted(LivingEntity)} 置位栈顶匹配帧，顶层 catch 据本层
+     *  committed 决定是否允许重发 target.hurt。 */
+    private static final ThreadLocal<Deque<HurtCommitFrame>> HURT_COMMIT_FRAMES =
+        ThreadLocal.withInitial(ArrayDeque::new);
+
+    /** 审查修 v1.4.9.11（CMB-02）：当前正在 post 的穿透三连“预览事件”实例（可嵌套：保存并恢复
+     *  外层）。预览事件只用于按 max 合并第三方加伤/限伤；随后同一 source 会由 actuallyHurt 内
+     *  ForgeHooks.onLivingHurt 的真实事件统一结算。本模组防御方觉醒禁疗易伤只在真实事件应用
+     *  一次——CombatAbilityHandler 用 {@link #isHurtEventPreview(LivingHurtEvent)} 按事件实例
+     *  精确匹配，只跳过这一个预览事件（第三方在预览监听器内递归触发的其它事件实例不受影响）；
+     *  补偿性补发事件（不跟随 actuallyHurt）不走预览，仍照常应用本模组修正一次。 */
+    private static final ThreadLocal<LivingHurtEvent> PREVIEW_HURT_EVENT = new ThreadLocal<>();
+
+    /** 判断给定事件是否为穿透三连当前正在 post 的预览事件（仅该事件不应用本模组禁疗易伤）。 */
+    public static boolean isHurtEventPreview(LivingHurtEvent event) {
+        return PREVIEW_HURT_EVENT.get() == event;
+    }
+
+    /** 审查修 v1.4.9.11（CMB-05）：Layer 2 情况 A 真实扣血提交点调用——置位当前
+     *  interceptAttackHurt 调用帧的 committed 标记（真正调用 actuallyHurt 之前置位，
+     *  此后即便 afterPierceFallback/pierceFeedback 或后续注入抛异常，顶层 catch 也不重发 hurt）。
+     *  不在 interceptAttackHurt 调用链内（直接 hurt 的 Layer 2 情况 A）或栈顶帧目标不是
+     *  本次 self（调用链内第三方对别目标的直接 hurt）时不置位，no-op。 */
+    public static void markHurtDamageCommitted(LivingEntity target) {
+        if (HURT_INTERCEPT_DEPTH.get() <= 0) return;
+        HurtCommitFrame frame = HURT_COMMIT_FRAMES.get().peek();
+        if (frame != null && frame.target() == target) {
+            frame.committed()[0] = true;
+        }
+    }
 
     /** 本次 hurt 调用链内 Layer 2 情况 A 已完成穿透三连的目标（Layer 0 见位即跳过重跑，防二次穿透）。
      *  审查修 v1.4.9.10：Layer 2 穿透后血量仍可能被 Boss 恢复，Layer 0 按"血量未降"再跑一轮
@@ -220,8 +260,12 @@ public final class PiercingGazeUtil {
         // 审查修 v1.4.9.10：hurt 调用链深度标记（Layer 2 情况 A 据此把穿透标记限定在同一 hurt 链内）
         int prevDepth = HURT_INTERCEPT_DEPTH.get();
         HURT_INTERCEPT_DEPTH.set(prevDepth + 1);
-        // 审查修 v1.4.9.10：提交标记——首次 target.hurt 返回后置 true，catch 不再二次 hurt
+        // 审查修 v1.4.9.10：提交标记——首次 target.hurt 返回后置 true，catch 不再二次 hurt。
+        // 审查修 v1.4.9.11（CMB-05）：本层帧同时压入 HURT_COMMIT_FRAMES，Layer 2 情况 A 在
+        // 真实扣血提交点（invokeActuallyHurt 之前）通过 markHurtDamageCommitted(living) 提前置位，
+        // 异常窗口不再二次 hurt。
         boolean[] committed = {false};
+        HURT_COMMIT_FRAMES.get().push(new HurtCommitFrame(living, committed));
         try {
             return doInterceptAttackHurt(living, target, source, amount, healthBefore, absorptionBefore, committed);
         } catch (Throwable t) {
@@ -244,10 +288,16 @@ public final class PiercingGazeUtil {
             return target.hurt(source, amount);
         } finally {
             HURT_INTERCEPT_DEPTH.set(prevDepth);
+            Deque<HurtCommitFrame> frames = HURT_COMMIT_FRAMES.get();
+            if (!frames.isEmpty()) {
+                frames.pop();
+            }
             if (prevDepth <= 0) {
                 // 审查修 v1.4.9.10：最外层收尾清穿透标记（异常/未消费路径防跨调用泄漏；
                 // hurt 不跨 tick，此处归零即保证标记只在同一 hurt 调用链内生效）
                 PIERCED_IN_CURRENT_HURT.remove();
+                // 审查修 v1.4.9.11（CMB-05）：最外层清空提交帧栈（异常路径防 ThreadLocal 残留）
+                HURT_COMMIT_FRAMES.remove();
             }
             VANILLA_HURT_SCOPE_BASE.set(prevScopeBase);
         }
@@ -306,7 +356,9 @@ public final class PiercingGazeUtil {
         boolean prevInPiercing = IN_PIERCING.get();
         IN_PIERCING.set(true);
         try {
-            float effective = postHurtEvent(living, source, amount);
+            // 审查修 v1.4.9.11（CMB-02）：三连首跳走预览事件——保留第三方 max 语义，
+            // 本模组防御方禁疗易伤留给紧随其后的 actuallyHurt 真实事件应用一次
+            float effective = postPreviewHurtEvent(living, source, amount);
             invokeActuallyHurt(living, source, effective);
             afterPierceFallback(living, source, effective, healthBefore, absorptionBefore);
             // 穿透反馈（穿透三连 = 真穿透；同目标同 tick 节流防三连刷屏）
@@ -399,6 +451,28 @@ public final class PiercingGazeUtil {
         LivingHurtEvent event = new LivingHurtEvent(target, source, amount);
         MinecraftForge.EVENT_BUS.post(event);
         return Math.max(amount, event.getAmount());
+    }
+
+    /**
+     * 审查修 v1.4.9.11（CMB-02）：穿透三连使用的“预览事件” post——语义与
+     * {@link #postHurtEvent} 相同（取 max 保留第三方加伤/限伤），但 post 期间置位
+     * {@link #isHurtEventPreview(LivingHurtEvent)} 匹配该事件实例，使本模组自身防御方觉醒禁疗易伤不在预览事件里乘，
+     * 只在其后 actuallyHurt 内的真实事件应用一次（防 1.2× → 1.44× 平方）。可嵌套（保存/恢复外层预览）。
+     */
+    public static float postPreviewHurtEvent(LivingEntity target, DamageSource source, float amount) {
+        LivingHurtEvent event = new LivingHurtEvent(target, source, amount);
+        LivingHurtEvent prev = PREVIEW_HURT_EVENT.get();
+        PREVIEW_HURT_EVENT.set(event);
+        try {
+            MinecraftForge.EVENT_BUS.post(event);
+            return Math.max(amount, event.getAmount());
+        } finally {
+            if (prev == null) {
+                PREVIEW_HURT_EVENT.remove();
+            } else {
+                PREVIEW_HURT_EVENT.set(prev);
+            }
+        }
     }
 
     /**

@@ -65,6 +65,12 @@ public final class DeathFinalizer {
             // 当前调用方均排除玩家，防未来新调用点对玩家直调 die 绕开 hurt 管线死亡语义）
             if (target instanceof Player) return;
             if (target.isRemoved()) return;
+            // 审查修 v1.4.9.11（P2-16 同类评估）：dead=true 一律不重跑 die——die() 的
+            // LivingDeathEvent 在内部 dead 守卫之前 post，重入会双发事件/双掉战利品。
+            //  · dead=true 且血量<=0：正常死亡流程（tickDeath）接管；
+            //  · dead=true 但血量>0 且未移除（被回血/外部只写 dead）：die 已执行过，本方法无
+            //    可补；其移除链/客户端包/容器抹除由处决语义 ExecutionFinalizer.finalizeKill
+            //    负责（dead 只跳过事件/掉落，不跳过移除链）。
             if (((LivingEntityFieldsAccessor) target).adventure_power$isDead()) return;
             if (!target.isDeadOrDying()) return;
 

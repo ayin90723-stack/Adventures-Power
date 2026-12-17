@@ -2,6 +2,7 @@ package com.ayin90723.adventure_power.util.probe;
 
 import com.ayin90723.adventure_power.config.ModConfig;
 import com.ayin90723.adventure_power.util.DebugLog;
+import com.ayin90723.adventure_power.util.HealthUtil;
 import net.minecraft.world.entity.LivingEntity;
 
 import java.lang.reflect.Field;
@@ -101,13 +102,21 @@ final class L4MethodProbe {
 
     // ==================== 主入口 ====================
 
+    /** strike 三态（审查修 v1.4.9.11 P2-06/ENG-07）：瞬态异常与"确认无路径"必须区分。 */
+    static final int STRIKE_NO_PATH = 0;
+    static final int STRIKE_HIT = 1;
+    /** 扫描期瞬态异常（CME/反射失败/代理类等）：不落 NO_PATH 负缓存，且调用方不得置 exhausted，下次可重试。 */
+    static final int STRIKE_TRANSIENT_ERROR = 2;
+
     /**
      * L4 攻击入口：缓存命中直接按语义攻击；未命中全图扫描候选方法并走探针协议。
      *
      * @param writeValue 攻击目标血量：淬魂传"读数−本次伤害"（磨血）；影杀处决传 0（归零）
-     * @return true 表示已按确认语义写入攻击值
+     * @return {@link #STRIKE_HIT}=已按确认语义写入攻击值；{@link #STRIKE_NO_PATH}=扫完确认无可用
+     *         写路径（或命中缓存后确认失效且本轮无路径）；{@link #STRIKE_TRANSIENT_ERROR}=扫描期
+     *         瞬态异常（不写负缓存，调用方不得据本轮后续失败置 exhausted）
      */
-    static boolean strike(LivingEntity target, float writeValue) {
+    static int strike(LivingEntity target, float writeValue) {
         // 正缓存快路径：解析 owner → 按语义攻击 + 写后联动验证（子代理审查修：方法调用
         // 副作用面大，无验证的缓存命中在目标换存储/方法加守卫后静默空转且无失效信号——
         // 与 L1 写后验证对齐）；解析/调用/验证失败视为漂移作废重扫
@@ -115,18 +124,18 @@ final class L4MethodProbe {
         if (cached != null) {
             Object owner = resolveOwner(target, cached.steps);
             if (owner != null && attack(target, owner, cached.method, cached.semantics, writeValue)) {
-                return true;
+                return STRIKE_HIT;
             }
             PATH_CACHE.remove(target);
             BloodWriteEngine.onPositiveCacheDrift();
         }
-        if (NO_PATH.contains(target.getClass())) return false;
+        if (NO_PATH.contains(target.getClass())) return STRIKE_NO_PATH;
 
         // 超预算退避 tombstone（子代理审查修）：巨图实体每次命中重付 20 万对象遍历无封存，
         // 与 L2 GRAPH_OVERWHELMED 同生命周期（级联失效清空重试）
         if (OVERWHELMED.contains(target.getClass())) {
             DebugLog.probe("[L4] {} 对象图超预算退避中，跳过本轮流扫", target.getClass().getSimpleName());
-            return false;
+            return STRIKE_NO_PATH;
         }
 
         try {
@@ -134,22 +143,23 @@ final class L4MethodProbe {
             List<Object> path = new ArrayList<>();
             int result = probeOwners(target, target, 0, visited, path, writeValue);
             if (result == OWNER_HIT) {
-                return true;
+                return STRIKE_HIT;
             }
             if (result == OWNER_ABORTED) {
                 OVERWHELMED.add(target.getClass());
                 DebugLog.probe("[L4] {} 对象图超预算（{} 对象），退避封存本类（级联失效时清空重试）",
                     target.getClass().getSimpleName(), visited.size());
-                return false;
+                return STRIKE_NO_PATH;
             }
         } catch (Exception e) {
-            // 审查修 v1.4.9.10：异常是"本轮失败"而非"该类无写路径"——不落负缓存，
-            // 否则一次瞬态异常（CME/反射失败/代理类）永久跳过 L4
-            DebugLog.probe("[L4] 扫描异常（不封存本类）: {}", e.toString());
-            return false;
+            // 审查修 v1.4.9.10/v1.4.9.11：异常是"本轮失败"而非"该类无写路径"——不落负缓存，
+            // 并以三态 TRANSIENT 返回让 BloodWriteEngine 本轮不置 exhausted，否则一次瞬态异常
+            // （CME/反射失败/代理类）永久跳过 L4
+            DebugLog.probe("[L4] 扫描瞬态异常（不封存本类，下次可重试）: {}", e.toString());
+            return STRIKE_TRANSIENT_ERROR;
         }
         NO_PATH.add(target.getClass());
-        return false;
+        return STRIKE_NO_PATH;
     }
 
     /**
@@ -327,6 +337,14 @@ final class L4MethodProbe {
                 return false;
             }
         }
+        // 审查修 v1.4.9.11（P2-04/ENG-05 + N-01）：上限/极限类方法一律不探——setMaxHealth 型
+        // 改的是 MAX_HEALTH 而非当前血量，probe m(ε) 会把上限压成 ε/污染上限；宁可不探也不猜语义
+        if (HealthUtil.isHealthLimitMethodName(name)) return false;
+        if (name.contains("max") || name.contains("limit") || name.contains("cap")
+            || name.contains("clamp") || name.contains("upper") || name.contains("ceiling")
+            || name.contains("bound")) {
+            return false;
+        }
         return true;
     }
 
@@ -376,8 +394,21 @@ final class L4MethodProbe {
             float maxHealth = target.getMaxHealth();
             float eps = ProbeScales.epsilon(reading);
             float before = target.getHealth();
+            // 二次审验 AUD-01：上限属性快照（base+modifier）——后续每次 invoke（含二次确认/还原调用）
+            // 后都校验，检出改写统一按快照还原，不再依赖 set 前缀/named max 假设。
+            HealthUtil.MaxHealthBackup maxBackup = HealthUtil.backupMaxHealth(target);
             m.invoke(owner, invokerArgs(m, target, eps));
             float after = target.getHealth();
+            // 审查修 v1.4.9.11（P2-04/ENG-05）：运行时上限守卫——即便有名字过滤漏网，任何探测
+            // 把 MAX_HEALTH 改写了都立即拒绝并尽力还原上限与原血量；不得让上限停留探针值 ε，
+            // 也不得在"无联动"分支直接 return 留下被污染的上限
+            float maxAfter = target.getMaxHealth();
+            if (maxHealthChanged(maxHealth, maxAfter)) {
+                restoreLimitProbeSideEffect(target, maxBackup, maxHealth, reading);
+                DebugLog.probe("[L4] 探针检出上限改写，拒绝并尝试还原 {}#{}（MAX_HEALTH {} → {}）",
+                    m.getDeclaringClass().getSimpleName(), m.getName(), maxHealth, maxAfter);
+                return 0;
+            }
             if (Math.abs(after - before) < ProbeScales.verifyThreshold(eps)) {
                 // [审查修 v1.4.9.8] 依据 docs/review/v1.4.9.7/11-verify-engine.md 原 #1 建议动作②
                 //（复核原文："真正确定可改进的是可观测性——拒绝路径零日志"）：本分支无可还原因
@@ -396,14 +427,16 @@ final class L4MethodProbe {
                 // setter 形状 → 二次确认（跟踪新值而非钳位，防 setMaxHealth 型）
                 float secondArg = after + eps;
                 m.invoke(owner, invokerArgs(m, target, secondArg));
+                if (maxHealthSideEffect(target, maxBackup, maxHealth, reading, m)) return 0;
                 float after2 = target.getHealth();
                 boolean tracks = Math.abs(after2 - secondArg) <= confirmTol;
                 if (tracks) {
                     // 确认路径的还原（子代理审查修：本调用只在 tracks 确认后执行，避免 delta 误入时
                     // "还原=额外扣血"；下方 tracks==false 分支的还原是 [审查修 v1.4.9.8] 新增，
                     // 其可还原性由"形状已实证为血量刻度"支撑，两处语义同形）
-                    m.invoke(owner, invokerArgs(m, target, reading));
-                    return 1;
+                m.invoke(owner, invokerArgs(m, target, reading));
+                if (maxHealthSideEffect(target, maxBackup, maxHealth, reading, m)) return 0;
+                return 1;
                 }
                 // [审查修 v1.4.9.8] 依据 docs/review/v1.4.9.7/11-verify-engine.md 原 #1（复核终裁 P2，
                 // 建议动作①「tracks==false 分支补一次 m(reading) 还原尝试，与 attack 的写后验证同姿态」）。
@@ -415,6 +448,7 @@ final class L4MethodProbe {
                 // 那也只是回到"目标自身规则下的 reading 处"，不会比"血量停在 ε"更糟；
                 // 且第二针 secondArg=after+ε 的痕迹由本次还原一并覆盖（setter 语义下末次调用决定状态）。
                 m.invoke(owner, invokerArgs(m, target, reading));
+                if (maxHealthSideEffect(target, maxBackup, maxHealth, reading, m)) return 0;
                 return 0;
             }
             // 反向分支前置反向地板闸（子代理审查修）：满血/近满血时 reading≈maxHealth，
@@ -432,11 +466,13 @@ final class L4MethodProbe {
                 // 且 tracks 判据 |0 − 0| = 0 恒过，把这个错误掩盖成"确认成功"。
                 float secondArg = (maxHealth - after) + eps; // 累计 +eps → 血量应降 eps
                 m.invoke(owner, invokerArgs(m, target, secondArg));
+                if (maxHealthSideEffect(target, maxBackup, maxHealth, reading, m)) return 0;
                 float after2 = target.getHealth();
                 boolean tracks = Math.abs(after2 - (maxHealth - secondArg)) <= confirmTol;
                 if (tracks) {
                     // 还原：累计原值 = maxHealth − reading（确认后执行）
                     m.invoke(owner, invokerArgs(m, target, maxHealth - reading));
+                    if (maxHealthSideEffect(target, maxBackup, maxHealth, reading, m)) return 0;
                     return 3;
                 }
                 // [审查修 v1.4.9.8] 依据 11-verify-engine.md 原 #1 建议动作①（反向分支同款）。
@@ -445,6 +481,7 @@ final class L4MethodProbe {
                 // m(maxHealth − reading)（累计原值）与上方确认路径的还原调用完全同形。
                 // 覆盖首针 m(ε) 与第二针 (maxHealth−after)+ε 两次写入的痕迹。
                 m.invoke(owner, invokerArgs(m, target, maxHealth - reading));
+                if (maxHealthSideEffect(target, maxBackup, maxHealth, reading, m)) return 0;
                 return 0;
             }
             if (Math.abs(after - (reading - eps)) <= driftTol) {
@@ -475,6 +512,48 @@ final class L4MethodProbe {
             return new Object[]{num, target};
         }
         return new Object[]{num};
+    }
+
+    /** 上限是否被探测改写（相对容差；浮点属性重算的零头不算）。 */
+    private static boolean maxHealthChanged(float before, float after) {
+        return Math.abs(after - before) > 1.0E-3F * Math.max(1.0F, Math.max(Math.abs(before), Math.abs(after)));
+    }
+
+    /**
+     * 二次确认/还原调用后的上限守卫（二次审验 AUD-01）：确认调用的参数可能远大于首针，
+     * 某些方法只在大参数下改写 MAX_HEALTH——每次 invoke 后都按快照还原上限/属性并恢复血量。
+     */
+    private static boolean maxHealthSideEffect(LivingEntity target, HealthUtil.MaxHealthBackup backup,
+                                               float maxBaseline, float readingBaseline, Method m) {
+        float now;
+        try {
+            now = target.getMaxHealth();
+        } catch (Exception e) {
+            restoreLimitProbeSideEffect(target, backup, maxBaseline, readingBaseline);
+            return true;
+        }
+        if (!maxHealthChanged(maxBaseline, now)) return false;
+        restoreLimitProbeSideEffect(target, backup, maxBaseline, readingBaseline);
+        DebugLog.probe("[L4] 二次调用检出上限改写，已还原并拒绝 {}#{}（MAX_HEALTH {} → {}）",
+            m.getDeclaringClass().getSimpleName(), m.getName(), maxBaseline, now);
+        return true;
+    }
+
+    /**
+     * 漏网上限类方法的探测副作用还原（审查修 P2-04；二次审验 AUD-01 改为属性快照还原）：
+     * 恢复 MAX_HEALTH 的 base/modifier 快照，再尽最大努力把被钳制的血量直写回原读数。
+     * 不按名字猜 set 前缀/不再次调用被探针方法（避免未知语义的巨值注入）。
+     */
+    private static void restoreLimitProbeSideEffect(LivingEntity target, HealthUtil.MaxHealthBackup backup,
+                                                    float maxBefore, float readingBefore) {
+        HealthUtil.restoreMaxHealth(target, backup);
+        try {
+            float eps = ProbeScales.epsilon(Math.max(Math.abs(readingBefore), 1.0F));
+            if (Math.abs(target.getHealth() - readingBefore) > ProbeScales.verifyThreshold(eps)) {
+                HealthUtil.setHealthDirect(target, readingBefore);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     /** 沿路径链从实体根解析 owner（Field=对象字段；其余=Map key / Collection index）。

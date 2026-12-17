@@ -12,6 +12,7 @@ import java.net.URL;
 import java.security.ProtectionDomain;
 import java.util.Map;
 import java.util.Set;
+import java.util.LinkedHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
@@ -63,8 +64,16 @@ public final class JvmSnapshotService {
     private JvmSnapshotService() {
     }
 
-    /** 快照存储：类 internal 名（a/b/C）→ 运行时真身字节码。 */
-    private static final Map<String, byte[]> SNAPSHOTS = new ConcurrentHashMap<>();
+    /** 快照缓存上限（审查修 v1.4.9.11 P2-03/ENG-04：LRU 淘汰最旧条目，不再整表 clear 误删本次快照）。 */
+    private static final int MAX_SNAPSHOTS = 256;
+
+    /** 快照存储：类 internal 名（a/b/C）→ 运行时真身字节码。access-order LRU，由 SNAPSHOT_LOCK 保护。 */
+    private static final Map<String, byte[]> SNAPSHOTS = new LinkedHashMap<>(64, 0.75F, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
+            return size() > MAX_SNAPSHOTS;
+        }
+    };
 
     /** 负缓存：不可快照（附加失败全局态 / hidden class / retransform 拒绝）的类名。 */
     private static final Set<String> UNAVAILABLE = ConcurrentHashMap.newKeySet();
@@ -88,7 +97,11 @@ public final class JvmSnapshotService {
             // 只关心 retransform 回调（classBeingRedefined != null）且命中请求集的类；
             // 初次类定义流经本 transformer 时一律返回 null（不参与定义期链路）
             if (classBeingRedefined != null && className != null && PENDING.contains(className)) {
-                SNAPSHOTS.put(className, classfileBuffer);
+                // 同锁保护（retransform 在本线程 SNAPSHOT_LOCK 内触发回调，重入安全）；
+                // 拷贝一份：JVMTI 规范下 classfileBuffer 只在回调期有效
+                synchronized (SNAPSHOT_LOCK) {
+                    SNAPSHOTS.put(className, classfileBuffer == null ? null : classfileBuffer.clone());
+                }
             }
             return null;
         }
@@ -108,8 +121,11 @@ public final class JvmSnapshotService {
     public static byte[] getRuntimeBytes(Class<?> cls) {
         if (cls == null) return null;
         String internal = cls.getName().replace('.', '/');
-        byte[] cached = SNAPSHOTS.get(internal);
-        if (cached != null) return cached;
+        // 锁内读（LRU get 会改访问序；与容量淘汰/写入互斥，避免并发 clear 窗口把成功快照误判 null）
+        synchronized (SNAPSHOT_LOCK) {
+            byte[] cached = SNAPSHOTS.get(internal);
+            if (cached != null) return cached;
+        }
         if (UNAVAILABLE.contains(internal)) return null;
         // 平台类硬排除（零修改承诺——见类注释只读纪律第 2 条）
         // 复查修（P2）：net/minecraftforge/ 必须排除——Forge 平台类（FakePlayer 在实体类链上、
@@ -144,7 +160,11 @@ public final class JvmSnapshotService {
             return null;
         }
         try {
+            byte[] bytes;
             synchronized (SNAPSHOT_LOCK) {
+                // 双检：等锁期间别的线程可能已完成同类快照
+                byte[] existing = SNAPSHOTS.get(internal);
+                if (existing != null) return existing;
                 PENDING.add(internal);
                 inst.addTransformer(DUMP_ONLY, true);
                 try {
@@ -153,25 +173,23 @@ public final class JvmSnapshotService {
                     inst.removeTransformer(DUMP_ONLY);
                     PENDING.remove(internal);
                 }
-                // 审查修 v1.4.9.10：缓存上限（每类一份类字节；长服全量 Boss 类不应无界）
-                if (SNAPSHOTS.size() > 256) {
-                    SNAPSHOTS.clear();
+                // LRU 已在 put 时淘汰最旧条目：本次刚写入的条目是最新项，不会被自己清掉；
+                // 锁内取回结果（审查修 v1.4.9.11 P2-03/ENG-04）
+                bytes = SNAPSHOTS.get(internal);
+                if (bytes == null) {
+                    // transformer 未回收（真实不可用，非淘汰误判）——负缓存
+                    UNAVAILABLE.add(internal);
                 }
             }
+            if (bytes == null) return null;
+            LOGGER.info("[JVM快照] 运行时真身快照命中 {}（{} 字节，含 Mixin/agent 全部 transformation）",
+                cls.getName(), bytes.length);
+            return bytes;
         } catch (Throwable t) {
             UNAVAILABLE.add(internal);
             LOGGER.warn("[JVM快照] {} retransform 失败：{}，退回类路径读", cls.getName(), t.toString());
             return null;
         }
-        byte[] bytes = SNAPSHOTS.get(internal);
-        if (bytes == null) {
-            // transformer 未回收（理论不应发生——防御性负缓存）
-            UNAVAILABLE.add(internal);
-            return null;
-        }
-        LOGGER.info("[JVM快照] 运行时真身快照命中 {}（{} 字节，含 Mixin/agent 全部 transformation）",
-            cls.getName(), bytes.length);
-        return bytes;
     }
 
     /** 附加状态查询（诊断用）。 */

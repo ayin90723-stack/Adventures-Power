@@ -39,6 +39,37 @@ public class NetworkHandler {
 
     private static int packetId = 0;
 
+    /** 效果 ID 的协议上限（UTF-8 字节）：与 readUtf/writeUtf(64) 及 BuffExclusionManager 过滤口径一致 */
+    public static final int MAX_EFFECT_ID_UTF8_BYTES = 64;
+
+    /** 合法请求被限频丢弃时权威回发的节流间隔（tick，P2-39）：在正常限频之外防刷包放大 */
+    private static final long CORRECTION_SYNC_INTERVAL_TICKS = 20;
+
+    /**
+     * 限频丢弃回发的节流闸：每个玩家每个限频表至少间隔 CORRECTION_SYNC_INTERVAL_TICKS
+     * 才获准回发一次权威状态，超时条目借机清理。
+     * @return true 表示本次可以回发权威状态
+     */
+    private static boolean tryAcquireCorrectionSync(java.util.Map<java.util.UUID, Long> throttle,
+                                                    java.util.UUID uuid, long now) {
+        Long last = throttle.get(uuid);
+        if (last != null && now - last < CORRECTION_SYNC_INTERVAL_TICKS) return false;
+        if (throttle.size() > 2048) {
+            throttle.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
+        }
+        throttle.put(uuid, now);
+        return true;
+    }
+
+    /**
+     * effectId 是否可安全编码进 64 字节上限的字符串字段（P3 CLI-08）：
+     * null/空串/UTF-8 超过 64 字节均不可发送。
+     */
+    public static boolean isEncodableBuffId(String effectId) {
+        return effectId != null && !effectId.isEmpty()
+            && effectId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= MAX_EFFECT_ID_UTF8_BYTES;
+    }
+
     public static void register() {
         // 0: AdventureSync — 服务端→客户端：冒险进度 Capability 同步
         INSTANCE.registerMessage(packetId++, AdventureSyncPacket.class,
@@ -86,8 +117,9 @@ public class NetworkHandler {
         INSTANCE.sendToServer(new BuffBlacklistSyncPacket(true));
     }
 
-    /** 客户端发送 Buff 排除切换请求 */
+    /** 客户端发送 Buff 排除切换请求（P3 CLI-08：不可编码的 effectId 直接跳过，不发必炸的包） */
     public static void sendBuffToggle(String effectId) {
+        if (!isEncodableBuffId(effectId)) return;
         INSTANCE.sendToServer(new BuffTogglePacket(effectId));
     }
 
@@ -135,6 +167,10 @@ public class NetworkHandler {
         DoubleJumpPacket.JUMP_COOLDOWN.remove(uuid);
         // 审查修 v1.4.9.10：限频丢弃纠正回发表同步清理
         DoubleJumpPacket.JUMP_CORRECTION_THROTTLE.remove(uuid);
+        // P2-39：合法请求被限频丢弃时的权威状态回发节流表同步清理
+        AbilityTogglePacket.TOGGLE_RESYNC_THROTTLE.remove(uuid);
+        BuffTogglePacket.BUFF_RESYNC_THROTTLE.remove(uuid);
+        SkillSwitchPacket.SWITCH_RESYNC_THROTTLE.remove(uuid);
     }
 
     // ===== 包定义 =====
@@ -219,15 +255,20 @@ public class NetworkHandler {
          *  C2S 包同基准 5 tick 限频；登出清理走 clearCooldowns） */
         static final java.util.Map<java.util.UUID, Long> BUFF_TOGGLE_COOLDOWN =
             new java.util.concurrent.ConcurrentHashMap<>();
+        /** 合法请求被 5 tick 限频丢弃时的权威黑名单回发节流表（P2-39；登出清理走 clearCooldowns） */
+        static final java.util.Map<java.util.UUID, Long> BUFF_RESYNC_THROTTLE =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
         public final String effectId;
 
         public BuffTogglePacket(String effectId) { this.effectId = effectId; }
 
-        public BuffTogglePacket(FriendlyByteBuf buf) { this.effectId = buf.readUtf(64); }
+        public BuffTogglePacket(FriendlyByteBuf buf) { this.effectId = buf.readUtf(MAX_EFFECT_ID_UTF8_BYTES); }
 
         public static void encode(BuffTogglePacket msg, FriendlyByteBuf buf) {
-            buf.writeUtf(msg.effectId);
+            // P3 CLI-08：与 decode 的 readUtf(64) 对称。超长/非法 ID 编码为空串（服务端校验直接丢弃），
+            // 不让 writeUtf 在客户端编码期抛异常断连；正常发送路径已由 sendBuffToggle/UI 前置拦截
+            buf.writeUtf(isEncodableBuffId(msg.effectId) ? msg.effectId : "", MAX_EFFECT_ID_UTF8_BYTES);
         }
 
         public static BuffTogglePacket decode(FriendlyByteBuf buf) {
@@ -247,6 +288,12 @@ public class NetworkHandler {
                 var progressOpt = AdventureProgressCapability.getAdventureProgress(player);
                 if (progressOpt.isEmpty()) return;
                 if (!AbilityGate.isActive(progressOpt.get(), AbilityIds.PERPETUAL_BLESSING)) return;
+                // P3 CLI-08：编码/解码统一 64 字节上限；空串/超长/未注册效果直接丢弃，
+                // 在限频与落库之前早退，不占窗口也不回包
+                if (!isEncodableBuffId(msg.effectId)) return;
+                ResourceLocation effectKey = ResourceLocation.tryParse(msg.effectId);
+                if (effectKey == null
+                    || !net.minecraftforge.registries.ForgeRegistries.MOB_EFFECTS.containsKey(effectKey)) return;
                 // [审查修 v1.4.9.8] 限频检查/写入下移到门禁之后（依据
                 // docs/review/v1.4.9.7/13-verify-event.md 原 #8）：原实现 put 位于冒险者/能力
                 // 门禁之前，任何玩家（含从未佩戴饰品的新号）每 5 tick 发一次本包即可在表里
@@ -257,7 +304,14 @@ public class NetworkHandler {
                     long now = server.getTickCount();
                     java.util.UUID uuid = player.getUUID();
                     Long last = BUFF_TOGGLE_COOLDOWN.get(uuid);
-                    if (last != null && now - last < 5) return;
+                    if (last != null && now - last < 5) {
+                        // P2-39：请求合法但命中限频——按 20 tick 节流回发权威黑名单，
+                        // 避免客户端点击无反馈/与持久状态脱节，同时不给恶意刷包放大回包量
+                        if (tryAcquireCorrectionSync(BUFF_RESYNC_THROTTLE, uuid, now)) {
+                            sendBlacklist(player);
+                        }
+                        return;
+                    }
                     // 容量兜底：与同文件 TOGGLE_COOLDOWN / SYNC_REQUEST_COOLDOWN /
                     // SKILL_COOLDOWN / SWITCH_COOLDOWN 四表口径一致（登出清理之外的第二道防线，
                     // 防会话异常结束导致登出事件未触发时条目累积）
@@ -266,14 +320,16 @@ public class NetworkHandler {
                     }
                     BUFF_TOGGLE_COOLDOWN.put(uuid, now);
                 }
-                if (net.minecraftforge.registries.ForgeRegistries.MOB_EFFECTS.containsKey(
-                        net.minecraft.resources.ResourceLocation.tryParse(msg.effectId))) {
-                    BuffExclusionManager.toggleBuffExclusion(player, msg.effectId);
-                    Set<String> updated = BuffExclusionManager.getBuffExclusionSet(player);
-                    INSTANCE.send(PacketDistributor.PLAYER.with(() -> player),
-                        new BuffBlacklistSyncPacket(updated));
-                }
+                BuffExclusionManager.toggleBuffExclusion(player, msg.effectId);
+                sendBlacklist(player);
             });
+        }
+
+        /** 向该玩家回发完整 Buff 排除列表（S2C 权威状态） */
+        private static void sendBlacklist(ServerPlayer player) {
+            Set<String> updated = BuffExclusionManager.getBuffExclusionSet(player);
+            INSTANCE.send(PacketDistributor.PLAYER.with(() -> player),
+                new BuffBlacklistSyncPacket(updated));
         }
     }
 
@@ -419,6 +475,9 @@ public class NetworkHandler {
          *  （间隔不影响正常 UI 点击节奏）。用全局 tick 而非维度 gameTime：跨维度基准错位。 */
         static final java.util.Map<java.util.UUID, Long> TOGGLE_COOLDOWN =
             new java.util.concurrent.ConcurrentHashMap<>();
+        /** 合法 toggle 被 5 tick 限频丢弃时的权威同步回发节流表（P2-39；登出清理走 clearCooldowns） */
+        static final java.util.Map<java.util.UUID, Long> TOGGLE_RESYNC_THROTTLE =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
         public static void handle(AbilityTogglePacket msg, Supplier<NetworkEvent.Context> ctx) {
             if (ctx.get().getDirection() != NetworkDirection.PLAY_TO_SERVER) {
@@ -443,16 +502,24 @@ public class NetworkHandler {
                     if (server == null) return;
                     long now = server.getTickCount();
                     Long last = TOGGLE_COOLDOWN.get(player.getUUID());
-                    if (last != null && now - last < 5) return; // 限频，静默丢弃
+                    if (last != null && now - last < 5) {
+                        // P2-39：请求已通过冒险者/已解锁门禁，仅因 5 tick 限频被丢弃——
+                        // 按 20 tick 节流回发权威 Capability（KB 级全量 NBT），客户端据此回滚/确认，
+                        // 恶意刷包最多每 20 tick 多换一次回包（正常受理本身仍限 5 tick）
+                        if (tryAcquireCorrectionSync(TOGGLE_RESYNC_THROTTLE, player.getUUID(), now)) {
+                            SyncUtil.syncToClient(player);
+                        }
+                        return;
+                    }
                     if (TOGGLE_COOLDOWN.size() > 2048) {
                         TOGGLE_COOLDOWN.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
                     }
                     TOGGLE_COOLDOWN.put(player.getUUID(), now);
                     AdventureProgressCapability.toggleAbility(player, msg.id);
                     SyncUtil.syncToClient(player);
-                    // v1.4.0 审查修复：补 persistentData 第二层同步——toggle 是此前唯一
-                    // 遗漏该同步的变更路径，若 toggle 后服务器崩溃且 ForgeCaps 恰未落盘，
-                    // 登录恢复会读过期快照，手动关闭的能力被"复活"（三层备份约定 7 缺口）
+                    // persistentData 第二层同步（约定 7 三层备份，v1.4.0 补；P2-42 补齐 SkillSwitch 后
+                    // 本路径不再是唯一补点）：若 toggle 后服务器崩溃且 ForgeCaps 恰未落盘，登录恢复
+                    // 会读过期快照，手动关闭的能力被"复活"
                     AdventureProgressCapability.getAdventureProgress(player)
                         .ifPresent(p -> SyncUtil.syncCapabilityToPersistent(player, p));
 
@@ -526,7 +593,11 @@ public class NetworkHandler {
 
         /** 限频表：与 AbilityTogglePacket 同理——每次释放都会执行服务端 AABB 实体查询
          *  （collectJudgmentTargets），恶意刷包放大查询开销（效果本身有 CD/GCD 强校验，
-         *  伪造包无法绕过冷却，这里只防查询放大）——限 5 tick 一次 */
+         *  伪造包无法绕过冷却，这里只防查询放大）。
+         *  P2-39：窗口由 5 tick 降为 1 tick——原 5 tick 会静默丢弃“审判空放后立即重按”的
+         *  合法请求（空放不设 CD/GCD，客户端预检也放行）；本包每次请求不回发网络包，最坏
+         *  放大 = 每玩家每 tick 一次 AABB 查询，与正常 tick 级操作同量级。 */
+        static final int SKILL_COOLDOWN_TICKS = 1;
         static final java.util.Map<java.util.UUID, Long> SKILL_COOLDOWN =
             new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -546,7 +617,7 @@ public class NetworkHandler {
                 if (server == null) return;
                 long now = server.getTickCount();
                 Long last = SKILL_COOLDOWN.get(player.getUUID());
-                if (last != null && now - last < 5) return; // 限频，静默丢弃
+                if (last != null && now - last < SKILL_COOLDOWN_TICKS) return; // 同 tick 重复包丢弃（空放不占 5 tick 窗口）
                 if (SKILL_COOLDOWN.size() > 2048) {
                     SKILL_COOLDOWN.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
                 }
@@ -575,6 +646,9 @@ public class NetworkHandler {
         /** 限频表：与 AbilityTogglePacket 同理——每次切换都会回发全量同步，限 5 tick 一次 */
         static final java.util.Map<java.util.UUID, Long> SWITCH_COOLDOWN =
             new java.util.concurrent.ConcurrentHashMap<>();
+        /** 合法切换被 5 tick 限频丢弃时的权威同步回发节流表（P2-39；登出清理走 clearCooldowns） */
+        static final java.util.Map<java.util.UUID, Long> SWITCH_RESYNC_THROTTLE =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
         public static void handle(SkillSwitchPacket msg, Supplier<NetworkEvent.Context> ctx) {
             if (ctx.get().getDirection() != NetworkDirection.PLAY_TO_SERVER) {
@@ -601,16 +675,26 @@ public class NetworkHandler {
                             if (server == null) return;
                             long now = server.getTickCount();
                             Long last = SWITCH_COOLDOWN.get(player.getUUID());
-                            if (last != null && now - last < 5) return; // 限频，静默丢弃
+                            if (last != null && now - last < 5) {
+                                // P2-39：合法切换被 5 tick 限频丢弃 -> 按 20 tick 节流回发权威 Capability
+                                // （客户端 Y 切换已不再乐观改写本地 index，回包用于确认/纠正显示）
+                                if (tryAcquireCorrectionSync(SWITCH_RESYNC_THROTTLE, player.getUUID(), now)) {
+                                    SyncUtil.syncToClient(player);
+                                }
+                                return;
+                            }
                             if (SWITCH_COOLDOWN.size() > 2048) {
                                 SWITCH_COOLDOWN.values().removeIf(t -> now - t > 6000); // 5 分钟超时清理
                             }
                             SWITCH_COOLDOWN.put(player.getUUID(), now);
                             progress.setActiveSkillIndex(msg.skillIndex);
-                            // 回发同步（v1.4.0 审查修复：移入门禁内）——接受时持久化确认，
-                            // 拒绝时（两端数据短暂不一致）让客户端乐观更新回滚到服务端
-                            // 真实状态，避免 HUD 索引永久偏离。未激活玩家客户端不会
-                            // 做乐观更新，回滚理由不成立，回发 KB 级 NBT 纯浪费流量
+                            // P2-42：技能索引写入后同步第二层 persistentData 备份（约定 7 三层备份），
+                            // 与 toggle / 技能释放同口径——否则崩溃后走 persistentData 兜底恢复时
+                            // activeSkillIndex 回退到上次备份的旧值
+                            SyncUtil.syncCapabilityToPersistent(player, progress);
+                            // 回发权威同步（v1.4.0 审查修复：移入门禁内）——客户端 Y 切换不再乐观
+                            // 改写本地 index，受理后由本同步落地并刷新 HUD；限频拒绝路径见上方
+                            // 节流回发。回发 KB 级 NBT 仅对已通过门禁/索引变化/限频的请求执行
                             SyncUtil.syncToClient(player);
                         }
                     });

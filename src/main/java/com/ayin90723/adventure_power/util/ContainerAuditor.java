@@ -19,7 +19,9 @@ import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import org.slf4j.Logger;
 
 import java.lang.reflect.Field;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 容器审计器（v1.4.9 第一部分，纯读）——对单个冒险者玩家逐项评估世界容器接纳状态。
@@ -36,7 +38,8 @@ import java.util.UUID;
  *       （反射读 Callback.entity == entity——换装型自定义 callback 检测，日志必含
  *       原 callback 实际类全名——低概率误伤面的定位唯一线索）</li>
  *   <li><b>A2 removalReason</b>：null 健康；非 null = 攻击签名证据（记日志，归位由
- *       TrueHealthMixin tick 自检①负责，审计不修）</li>
+ *       TrueHealthMixin tick 自检①负责，审计不修）；读取失败（accessor 失效）= 无法判断，
+ *       按健康继续、不当作缺失或攻击证据（见 {@link #readRemovalReason(Entity)}）</li>
  *   <li><b>A3 knownUuids</b>：PESM UUID 注册表含本实体</li>
  *   <li><b>A4 byUuid/byId 双查</b>：visibleEntityStorage 是 EntityLookup 类（byId/byUuid
  *       双表）——getEntity(UUID) 只走 byUuid，仅抹 byId 时单查判据恒绿（七轮评审 P1）；
@@ -47,8 +50,9 @@ import java.util.UUID;
  *   <li><b>A7 追踪</b>：ChunkMap.entityMap 条目存在即健康（玩家不追踪自己、seenBy
  *       单人局恒空——二轮评审：恒假判据会造成无限重建循环；seenBy 降级为诊断字段）</li>
  *   <li><b>A8 players</b>：level.players()（公共方法直返字段本体）</li>
- *   <li><b>A9 PlayerList 名册</b>：getPlayers() + playersByUUID 双表（vp 连招腿②直删
- *       名册后服务器视角玩家不存在：saveAll/广播//list 全部失明）</li>
+ *   <li><b>A8/A9 名册判据</b>：按 UUID 统计同 UUID 条目恰为 1 且该条目就是当前实例
+ *       （ServerPlayer 沿袭 Entity.equals 按 entity id 比较，不能直接当恒等语义用）；
+ *       A9 另查 playersByUUID.get(uuid) == player（反射不可用时只查公共半边）</li>
  * </ul>
  * <p>
  * 驱动与分级动作见 {@code ContainerAuditHandler}；重建见 {@code ContainerRebuilder}。
@@ -95,6 +99,50 @@ public final class ContainerAuditor {
     /** 审查修 v1.4.9.10：A1 反射基建缺失的一次性 ERROR 标志——审计每轮每玩家都会走
      *  callbackBelongsTo，逐条刷屏无意义；与静态块 ClassNotFoundException 分支同款提示。 */
     private static volatile boolean callbackBasisMissingLogged;
+
+    /** 审查修 v1.4.9.11（CTR-04）：removalReason accessor 读取失效的一次性 WARN 标志
+     *  （审计 A2/handler 门禁/rebuilder gateOk 共用读取入口，整个进程只告警一次）。 */
+    private static final AtomicBoolean REMOVAL_REASON_READ_FAILED_WARNED = new AtomicBoolean(false);
+
+    /**
+     * removalReason 安全读取的三态结果（CTR-04）：
+     * <ul>
+     *   <li>{@code available && value == null}：读取成功，健康（无移除理由）；</li>
+     *   <li>{@code available && value != null}：读取成功，攻击签名证据；</li>
+     *   <li>{@code !available}：读取失败（accessor 失效等环境故障）——无法判断：只读审计
+     *       按健康/无证据降级（不判缺失、不当作攻击证据），写侧门禁（ContainerRebuilder/
+     *       ContainerAuditHandler）必须 fail-closed 跳过 revive/修血/重注册。</li>
+     * </ul>
+     */
+    public record RemovalReasonRead(boolean available, Entity.RemovalReason value) {
+        public static final RemovalReasonRead UNAVAILABLE = new RemovalReasonRead(false, null);
+        public static final RemovalReasonRead CLEAR = new RemovalReasonRead(true, null);
+
+        /** 读取成功且非 null（攻击签名证据）。 */
+        public boolean isEvidence() {
+            return available && value != null;
+        }
+    }
+
+    /**
+     * 安全读取 {@code Entity.removalReason}（审计 A2 / handler 门禁 / rebuilder gateOk
+     * 的唯一入口）。访问器失效（ClassCastException、AbstractMethodError、NoSuchFieldError
+     * 等）时捕获并返回 {@link RemovalReasonRead#UNAVAILABLE}，首次失效限频 WARN 一次——
+     * 环境故障不得演变成 A2 永久缺失、重建每轮抛异常/WARN 刷屏或异常穿出 tick。
+     */
+    public static RemovalReasonRead readRemovalReason(Entity entity) {
+        try {
+            Entity.RemovalReason reason =
+                ((EntityFieldsAccessor) (Object) entity).adventure_power$getRemovalReason();
+            return reason == null ? RemovalReasonRead.CLEAR : new RemovalReasonRead(true, reason);
+        } catch (Throwable t) {
+            if (REMOVAL_REASON_READ_FAILED_WARNED.compareAndSet(false, true)) {
+                LOGGER.warn("[容器审计] removalReason accessor 读取失败，审计按「无法判断/健康」降级、"
+                    + "写侧门禁 fail-closed 跳过修复与重建（不判缺失、不当作攻击证据；后续不再重复告警）", t);
+            }
+            return RemovalReasonRead.UNAVAILABLE;
+        }
+    }
 
     // ==================== 审计结果 ====================
 
@@ -178,16 +226,13 @@ public final class ContainerAuditor {
         } catch (Exception ignored) {
         }
 
-        // A2 removalReason：非 null 即攻击签名证据（记日志；归位由 tick 自检①负责）
-        try {
-            Entity.RemovalReason reason =
-                ((EntityFieldsAccessor) (Object) player).adventure_power$getRemovalReason();
-            if (reason == null) {
-                mask |= A_REMOVAL_REASON;
-            } else {
-                removalEvidence = reason;
-            }
-        } catch (Exception ignored) {
+        // A2 removalReason：非 null 即攻击签名证据（记日志；归位由 tick 自检①负责）。
+        // 审查修 CTR-04：读取失败（accessor 失效）按「无法判断/健康」继续，不判缺失、不当作证据
+        RemovalReasonRead removal = readRemovalReason(player);
+        if (!removal.isEvidence()) {
+            mask |= A_REMOVAL_REASON;
+        } else {
+            removalEvidence = removal.value();
         }
 
         PersistentEntitySectionManager<?> pesm =
@@ -253,12 +298,11 @@ public final class ContainerAuditor {
         }
 
         // A8 players（公共方法直返字段本体）
-        // 复查补：判据由 contains 升级为"计数恰为 1"——ServerPlayer 不覆写 equals（恒等语义），
-        // 故 frequency 可用；vanilla 回调（onTrackingStart 对玩家的 players.add 无 contains 守卫）
-        // 与重建链都在写这张表，重复条目原先永远测不出（containerEntriesHealthy 恒真 → 永不触发
-        // 重建）。计数为 1 才健康，重复交给重建链的 removeIf 去重收口
+        // 审查修 CTR-01：ServerPlayer 沿袭 Entity.equals（按 entity id 比较，不是恒等语义），
+        // Collections.frequency == 1 既测不出同 id 重复条目，也测不出「同 UUID、不同 id」的旧实例。
+        // 改为按 UUID 收口：同 UUID 条目恰为 1 且就是当前实例才健康；重建第 6 步按同一判据去重。
         try {
-            if (java.util.Collections.frequency(level.players(), player) == 1) {
+            if (exactlyCurrentPlayer(level.players(), player)) {
                 mask |= A_LEVEL_PLAYERS;
             }
         } catch (Exception ignored) {
@@ -267,13 +311,11 @@ public final class ContainerAuditor {
         // A9 PlayerList 名册双表（getPlayers 公共方法 + playersByUUID 反射；反射不可用只查公共半边）
         try {
             PlayerList playerList = level.getServer().getPlayerList();
-            // 审查修 v1.4.9.10：名册判据由 contains 改为「计数恰为 1」，与 A8 的
-            // Collections.frequency(level.players(), player) == 1 同口径——ServerPlayer
-            // 不覆写 equals（恒等语义）故 frequency 可用；重复条目（重建链/vanilla 回调
-            // 双写）原先永远测不出，名册半边恒判健康
-            boolean inList = java.util.Collections.frequency(playerList.getPlayers(), player) == 1;
+            // 审查修 CTR-01：与 A8 同口径——按 UUID 统计同 UUID 条目恰为 1 且该条目 == player；
+            // playersByUUID 校验 value 就是当前实例（旧实例/错值均判不健康）
+            boolean inList = exactlyCurrentPlayer(playerList.getPlayers(), player);
             var byUuid = PlayerListFields.playersByUUID(playerList);
-            boolean inMap = byUuid == null || byUuid.containsKey(player.getUUID());
+            boolean inMap = byUuid == null || byUuid.get(player.getUUID()) == player;
             if (inList && inMap) {
                 mask |= A_PLAYER_LIST;
             }
@@ -281,6 +323,25 @@ public final class ContainerAuditor {
         }
 
         return new AuditResult(mask, removalEvidence, foreignCallback, seenBy);
+    }
+
+    /**
+     * 名册健康判据（A8/A9 共用）：按 UUID 统计同 UUID 条目，恰有 1 条且该条就是当前实例。
+     * 不依赖 {@code Entity.equals}（它按 entity id 比较）——同 id 重复条目与同 UUID 旧实例
+     * 残留都会判不健康。
+     */
+    private static boolean exactlyCurrentPlayer(List<ServerPlayer> list, ServerPlayer player) {
+        if (list == null) return false;
+        UUID uuid = player.getUUID();
+        int sameUuid = 0;
+        boolean selfPresent = false;
+        for (ServerPlayer p : list) {
+            if (p != null && uuid.equals(p.getUUID())) {
+                sameUuid++;
+                if (p == player) selfPresent = true;
+            }
+        }
+        return sameUuid == 1 && selfPresent;
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.ayin90723.adventure_power.util.probe.gate;
 
+import com.ayin90723.adventure_power.config.ModConfig;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodInsnNode;
@@ -53,8 +54,17 @@ public final class HealingChannelProbe {
         return CHANNELS.computeIfAbsent(cls, HealingChannelProbe::scan);
     }
 
-    /** 探查 + 一次性诊断日志（禁疗标记首次对某类挂上时调用）。 */
+    /**
+     * 探查 + 一次性诊断日志（禁疗标记首次对某类挂上时调用）。
+     * <p>
+     * 审查修 GATE-07：调试门禁判断必须早于 {@link #LOGGED} 占位——原实现先 putIfAbsent
+     * 再调 DebugLog.healingBlock（内部才判总开关+子开关）：首次挂标记时若调试关着，
+     * LOGGED 已被永久占位，之后即使打开调试该类的通道探查日志也不会再输出。现在调试
+     * 门禁关闭时直接返回、不占位，开启后首次调用仍能输出一次。
+     */
     public static void probeAndLog(Class<?> cls) {
+        // 与 DebugLog.healingBlock 的门禁同口径（总开关 && 禁疗子开关）；关闭时不探查、不占 LOGGED
+        if (!ModConfig.DEBUG_LOG.get() || !ModConfig.DEBUG_LOG_HEALING_BLOCK.get()) return;
         Channel ch = probe(cls);
         if (LOGGED.putIfAbsent(cls, Boolean.TRUE) == null) {
             com.ayin90723.adventure_power.util.DebugLog.healingBlock(

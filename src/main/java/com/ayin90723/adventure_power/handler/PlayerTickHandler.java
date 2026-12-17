@@ -59,13 +59,29 @@ public class PlayerTickHandler {
      * 需对非冒险者执行，故在分发器门禁前调用。
      */
     public static void tickSafetyNet(Player player) {
-        // 补发冒险饰品 + 自动激活冒险者（每玩家仅一次；内存标记 + persistentData 双保险）
-        if (!VERIFIED_BEGIN_ITEM.contains(player.getUUID())) {
-            VERIFIED_BEGIN_ITEM.add(player.getUUID());
+        UUID uuid = player.getUUID();
+        // 补发冒险饰品 + 自动激活冒险者（每玩家会话一次；内存标记 + persistentData 双保险）
+        if (!VERIFIED_BEGIN_ITEM.contains(uuid)) {
             if (!player.getPersistentData().getBoolean(PersistentDataKeys.VERIFIED_BEGIN_ITEM_KEY)) {
-                player.getPersistentData().putBoolean(PersistentDataKeys.VERIFIED_BEGIN_ITEM_KEY, true);
+                // 审查修 HND-12：先执行 give/check，全部成功后才写持久标记——原实现先置位，
+                // 任一步抛异常（runSafely 吞掉）后本会话不再重试、持久标记也已写死。
+                // 现在异常时两处标记均未写，下一 tick 自动重试（give/check 均幂等）。
                 CapabilityLifecycleHandler.giveAdventureBeginIfNeeded(player);
                 CapabilityLifecycleHandler.checkAndActivateAdventurer(player);
+                player.getPersistentData().putBoolean(PersistentDataKeys.VERIFIED_BEGIN_ITEM_KEY, true);
+            }
+            // 只有执行未抛异常才加入内存集
+            VERIFIED_BEGIN_ITEM.add(uuid);
+        }
+        // 低成本周期兜底（HND-12）：背包满时首次发放/补发的饰品会 spawnAtLocation 落在脚下，
+        // 玩家本次会话捡起后原实现只在登录/Clone 才跑 checkAndActivateAdventurer → 不重登
+        // 一直未激活。每 20 tick（约 1 秒）补跑一次；已激活/全解锁内部早退，幂等。
+        if (player.tickCount % 20 == 0) {
+            CapabilityLifecycleHandler.checkAndActivateAdventurer(player);
+            // progress 读空时 PlayerTickDispatcher 在 AllSeeingHandler.cleanupIfInactive 之前
+            // 早退：此处每 20 tick 兜底清理本模组隐藏夜视（仅 persistent 来源标记命中才动作）
+            if (AdventureProgressCapability.getAdventureProgress(player).isEmpty()) {
+                AllSeeingHandler.cleanupIfInactive(player);
             }
         }
     }

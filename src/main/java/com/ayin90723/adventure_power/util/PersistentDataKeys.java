@@ -25,7 +25,8 @@ public final class PersistentDataKeys {
 
     /** 冒险饰品已自动发放/补发过一次标记（boolean，v1.4.9.10）：自动补发链只放行一次，
      *  防止饰品放箱子/丢地后重新登录被重复发放（复制漏洞）；老存档无标记时仍放行一次并置位。
-     *  仅约束自动补发，显式补发（/ap activate 清除 GOT_BEGIN_KEY 后走发放链）不受影响 */
+     *  仅约束自动补发：显式补发（/ap activate）会同时清除本标记与 GOT_BEGIN_KEY /
+     *  VERIFIED_BEGIN_ITEM_KEY 后重走发放链，对已激活/已全解锁玩家同样生效（真丢失可恢复） */
     public static final String ADVENTURE_ITEM_GRANTED = "MME_ItemGranted";
 
     /** survive_night 里程碑「本夜已度过」标记（boolean，v1.4.0 落盘）：
@@ -47,6 +48,10 @@ public final class PersistentDataKeys {
     /** 旧版阶段标记（v1.0 遗留），用于迁移旧物品 NBT（int） */
     public static final String OLD_STAGE_KEY = "AdventureStage";
 
+    /** 物品 NBT 里程碑键前缀（"MME_Milestone_" + 首字母大写 id）：扫描/回灌注册表外死 ID 进度时
+     *  按此前缀识别全部里程碑键（审查修 P2-34 / PRG-02） */
+    public static final String MILESTONE_KEY_PREFIX = "MME_Milestone_";
+
     /**
      * 构造里程碑在物品 NBT 中使用的键名（与旧版兼容）。
      * <p>
@@ -60,8 +65,8 @@ public final class PersistentDataKeys {
         // 审查修 P2#2：数据包里程碑 id 为空字符串时 charAt(0) 抛 StringIndexOutOfBounds——
         // 位于服务端主线程 grant/sync 链上会崩服（MilestoneRegistry 已在加载侧拦截空 id，
         // 此处兜底防御）
-        if (id == null || id.isEmpty()) return "MME_Milestone_";
-        return "MME_Milestone_" + Character.toUpperCase(id.charAt(0)) + id.substring(1);
+        if (id == null || id.isEmpty()) return MILESTONE_KEY_PREFIX;
+        return MILESTONE_KEY_PREFIX + Character.toUpperCase(id.charAt(0)) + id.substring(1);
     }
 
     /** 指令后门解锁的被禁用能力（物品 NBT 子键：CompoundTag，key=能力ID, value=解锁时刻里程碑数）。

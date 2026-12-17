@@ -94,16 +94,18 @@ public class LootAllHandler {
             .withOptionalParameter(LootContextParams.KILLER_ENTITY, player)
             .withOptionalParameter(LootContextParams.DIRECT_KILLER_ENTITY, event.getSource().getDirectEntity())
             .withOptionalParameter(LootContextParams.LAST_DAMAGE_PLAYER, player)
+            // 与原版 LivingEntity.dropFromLootTable 对齐：幸运属性影响读取 luck 的表函数/条件
+            .withLuck(player.getLuck())
             .create(LootContextParamSets.ENTITY);
 
-        // 觉醒判定：fullyUnlocked + 配置开启取最大 -> AWAKEN 标志 + 觉醒份数
-        // [审查修 v1.4.9.8] 变量名更正（依据复核报告 13-verify-event.md §1 原#5）：
-        // LOOT_ALL_AWAKENED_MAX_COUNT 是 BooleanValue「觉醒时每样取掉落表最大数量」开关
-        // （配对 LootContextBuilderMixin 的 AWAKEN 标志），原名 awakened 与紧邻的
-        // LOOT_ALL_AWAKENED_COPIES（真正的觉醒份数）并排时极易误读为"觉醒份数开关"。
-        // 纯命名，无行为变化。
-        boolean takeMaxCount = progress.isFullyUnlocked() && ModConfig.LOOT_ALL_AWAKENED_MAX_COUNT.get();
-        int copies = takeMaxCount ? ModConfig.LOOT_ALL_AWAKENED_COPIES.get() : ModConfig.LOOT_ALL_COPIES.get();
+        // 觉醒两个维度相互独立（v1.4.9.11 修 HND-05）：
+        // ① takeMaxCount = 觉醒 + loot_all_awakened_max_count 开关 → 仅驱动 AWAKEN 标志
+        //    （LootContextBuilderMixin 注入 ConstantMaxRandomSource 取最大数量）；
+        // ② copies（份数）只看觉醒状态：觉醒取 loot_all_awakened_copies，否则 loot_all_copies；
+        //    不再被 ① 的开关连带回落基础份数。copies<=0 时不额外滚取（直接 return）。
+        boolean awakened = progress.isFullyUnlocked();
+        boolean takeMaxCount = awakened && ModConfig.LOOT_ALL_AWAKENED_MAX_COUNT.get();
+        int copies = awakened ? ModConfig.LOOT_ALL_AWAKENED_COPIES.get() : ModConfig.LOOT_ALL_COPIES.get();
         if (copies <= 0) return;
 
         // 额外滚取：标志位驱动 Mixin 绕过条件 + 遍历 entries + 觉醒取最大
@@ -120,7 +122,9 @@ public class LootAllHandler {
         try {
             lootLoop:
             for (int i = 0; i < copies; i++) {
-                for (ItemStack stack : table.getRandomItems(params)) {
+                // 与原版同口调用：显式传 entity.getLootTableSeed()（固定种子实体额外掉落可复现，
+                // 0 时由 LootContext 取随机种子），而非无 seed 重载
+                for (ItemStack stack : table.getRandomItems(params, entity.getLootTableSeed())) {
                     if (stack.isEmpty()) continue;
                     // 额外掉落过滤（黑名单/唱片/头颅，配置默认关闭 = 不过滤，保持原行为）
                     if (isFiltered(stack)) continue;

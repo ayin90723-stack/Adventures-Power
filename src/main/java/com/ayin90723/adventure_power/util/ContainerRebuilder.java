@@ -2,7 +2,6 @@ package com.ayin90723.adventure_power.util;
 
 import com.ayin90723.adventure_power.capability.AdventureProgressCapability;
 import com.ayin90723.adventure_power.capability.IAdventureProgress;
-import com.ayin90723.adventure_power.mixin.EntityFieldsAccessor;
 import com.ayin90723.adventure_power.mixin.EntityLevelCallbackAccessor;
 import com.ayin90723.adventure_power.mixin.PesmFieldAccessor;
 import com.ayin90723.adventure_power.mixin.ServerLevelContainerAccessor;
@@ -32,12 +31,15 @@ import java.util.UUID;
  * <p>
  * 流程（每步前置 before 检查，幂等，大多数调用零写入直通）：
  * <ol>
- *   <li>门禁（排除式）+ 第 0 步 UUID 归属校验（防双实体；先于任何写入——放弃路径零副作用）</li>
- *   <li>第 0.1 步血量/死亡状态归位（revive + repairHealth）</li>
- *   <li>二级缺失分支（A3~A9 任一为假）：旧 section 残留清理 → 重注册
+ *   <li>只读前置门禁（排除式：维度切换/连接/合法移除理由）+ 第 0 步 UUID 归属校验
+ *       （防双实体；先于任何 capability 读取/reviveCaps 与写入——放弃路径零副作用）</li>
+ *   <li>能力门禁（两段式读取）+ 第 0.1 步血量/死亡状态归位（revive + repairHealth）</li>
+ *   <li>二级缺失分支（A3~A9 任一为假）：仅当 A4/A5 缺失、确定要重注册时才清理当前
+ *       chunk 的旧 section 条目（与重注册成对；CTR-02）→ 重注册
  *       （addNewEntityWithoutEvent，Forge patch 无事件版）/ knownUuids 直补 → tick 表
  *       直塞（add 无 isRemoved 门禁）→ 追踪重建（onTrackingStart——v1.3.9"复活后客户端
- *       失联卡死"缺失的一环）→ players 表 → PlayerList 名册双表</li>
+ *       失联卡死"缺失的一环）→ players 表按 UUID 收口 → PlayerList 名册双表按 UUID
+ *       覆盖收口（CTR-01/CTR-03）</li>
  *   <li>公共尾步：Callback 手工重建（缺失或换装；重注册成功装了新 Callback 时自然短路）</li>
  *   <li>尾部复查：以容器事实为准</li>
  * </ol>
@@ -74,6 +76,32 @@ public final class ContainerRebuilder {
     }
 
     /**
+     * 只读 Capability 读取（不调用 {@code reviveCaps()}，CTR-05）：供调用方在 UUID 归属
+     * 校验之后、需要避免放弃路径副作用时使用；异常同样归"读空"。
+     */
+    public static IAdventureProgress readProgress(ServerPlayer player) {
+        try {
+            return AdventureProgressCapability.getAdventureProgress(player).orElse(null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * UUID 归属只读校验（CTR-05）：目标 UUID 在所在 ServerLevel 的索引里是否指向另一个
+     * 活跃实体。不读 capability、不 reviveCaps、零写入；与 rebuild 第 0 步放弃判据同源。
+     */
+    public static boolean uuidOwnedByActiveOther(ServerPlayer player) {
+        return player.level() instanceof ServerLevel level && foreignUuidOwner(level, player) != null;
+    }
+
+    /** 返回占用本玩家 UUID 的另一个活跃实体；无占用返回 null。纯读。 */
+    private static Entity foreignUuidOwner(ServerLevel level, ServerPlayer player) {
+        Entity other = level.getEntity(player.getUUID());
+        return other != null && other != player && !other.isRemoved() ? other : null;
+    }
+
+    /**
      * 排除式重建门禁（评审修订，非法举法）：backup &gt; 0 && 在线 && !isChangingDimension
      * && reason ∉ {UNLOADED_WITH_PLAYER, CHANGED_DIMENSION}。
      * <p>
@@ -87,15 +115,24 @@ public final class ContainerRebuilder {
      * 实体侧可观察标志只有名册时序），放行后容器全丢 + reason=DISCARDED 残留——
      * 恰恰需要本链重建兜底（网络层枚举仍可达受害者，重建含 revive 清 reason）。
      */
-    private static boolean gateOk(ServerPlayer player) {
+    private static boolean gateBasicsOk(ServerPlayer player) {
         if (player.isChangingDimension()) return false;
         if (player.connection == null) return false;
-        Entity.RemovalReason reason =
-            ((EntityFieldsAccessor) (Object) player).adventure_power$getRemovalReason();
-        if (reason == Entity.RemovalReason.UNLOADED_WITH_PLAYER
-            || reason == Entity.RemovalReason.CHANGED_DIMENSION) {
-            return false;
-        }
+        // 审查修 CTR-04/二次审验 AUDx-01：统一走安全读取入口；读取失败=无法判断移除是否
+        // 合法（accessor 失效时无法排除 UNLOADED_WITH_PLAYER/CHANGED_DIMENSION 竞态）→
+        // 写侧 fail-closed 拒绝 revive/修血/重注册。本方法纯只读、不读 capability，可在
+        // UUID 归属校验之前调用（CTR-05）。
+        ContainerAuditor.RemovalReasonRead reason = ContainerAuditor.readRemovalReason(player);
+        if (!reason.available()) return false;
+        return !(reason.value() == Entity.RemovalReason.UNLOADED_WITH_PLAYER
+            || reason.value() == Entity.RemovalReason.CHANGED_DIMENSION);
+    }
+
+    /**
+     * 能力门禁（两段式读取）：要求防御态且 backup &gt; 0（有限值）。两段式在读空时会
+     * 调用 {@code reviveCaps()}，故必须在 UUID 归属校验之后调用（CTR-05）。
+     */
+    private static boolean progressGateOk(ServerPlayer player) {
         IAdventureProgress progress = twoStageProgress(player);
         // P3-7 门禁对齐：调用方（ContainerAuditHandler.auditPlayer）已门禁，此处自门禁补
         // isAdventurer 同构检查——防 backup>0 残留的非防御态实体被直调 rebuild 时误 revive/
@@ -120,25 +157,29 @@ public final class ContainerRebuilder {
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static boolean rebuild(ServerPlayer player, boolean allowFullRebuild) {
         try {
-            if (!gateOk(player)) return false;
             if (!(player.level() instanceof ServerLevel level)) return false;
-
-            PersistentEntitySectionManager rawPesm =
-                ((ServerLevelContainerAccessor) (Object) level).adventure_power$getEntityManager();
-            if (rawPesm == null) return false;
-            UUID uuid = player.getUUID();
-            ContainerAuditor.AuditResult before = ContainerAuditor.audit(player);
+            // 门禁前半：纯只读（不读 capability、不 reviveCaps）
+            if (!gateBasicsOk(player)) return false;
 
             // 第 0 步：UUID 归属校验——别的实体已占用本 UUID 则放弃（防双实体）
-            // 审查修 v1.4.9.10：本校验整体前移至 revive/修血之前——原顺序下（旧 :143-149）
-            // 放弃路径已落地 unsetRemoved/reviveCaps 与血量归位写入，与"放弃=零写入"语义
-            // 矛盾。现在冲突时直接 return，不做任何 revive/修血/容器写入
-            Entity other = level.getEntity(uuid);
-            if (other != null && other != player && !other.isRemoved()) {
+            // 审查修 CTR-05：本校验必须先于任何 capability 读取/reviveCaps 及写入——原 gateOk
+            // 先调 twoStageProgress（读空即 reviveCaps），使放弃路径仍产生副作用。现顺序为
+            // 只读前置门禁 → 归属校验 → 能力门禁（progressGateOk）→ revive/修血/容器写入。
+            UUID uuid = player.getUUID();
+            Entity other = foreignUuidOwner(level, player);
+            if (other != null) {
                 LOGGER.warn("[容器重建] {} 放弃：UUID 已被活跃实体 {} 占用（uuid-owned-by-active-other）",
                     player.getGameProfile().getName(), other.getClass().getName());
                 return false;
             }
+
+            // 能力门禁：可能 reviveCaps，故在 UUID 归属校验之后
+            if (!progressGateOk(player)) return false;
+
+            PersistentEntitySectionManager rawPesm =
+                ((ServerLevelContainerAccessor) (Object) level).adventure_power$getEntityManager();
+            if (rawPesm == null) return false;
+            ContainerAuditor.AuditResult before = ContainerAuditor.audit(player);
 
             // 第 0.1 步：血量/死亡状态归位（自家既有逻辑，先保证"活着"再谈容器）——公共
             player.revive();  // Forge patch：unsetRemoved + reviveCaps
@@ -156,16 +197,19 @@ public final class ContainerRebuilder {
             // 全在时仅 Callback 可能被拧/换装，尾步闭环
             if (allowFullRebuild && !before.containerEntriesHealthy()) {
 
-                // 第 0.5 步：旧 section 身份清理（防双份）——对实体所在 chunk 的全部已存在
-                // section 扫描，按 == 身份移除残留条目（覆盖"只清了 tick/UUID 表没动 section"
-                // 与"实体坐标已变、残留躺在旧坐标 section"两种情况；ClassInstanceMultiMap
-                // 为 identity 语义，按 == 移除恰好）
-                EntitySectionStorageCleaner.cleanCurrentChunkSections(rawPesm, player);
-
                 // 第 3 步：空间索引/视图缺失 → 原版全链重注册（单一入口恢复
-                // section+Callback+追踪+tick 表）；仅 knownUuids 缺失则直补
+                // section+Callback+追踪+tick 表）；仅 knownUuids 缺失则直补。
+                // 审查修 CTR-02：旧 section 清理只在确定要重注册（A4/A5 缺失）时执行——
+                // 原实现在分支入口无条件清理，仅 A3/A6/A7/A8/A9 缺失时会跳过重注册，
+                // A5 首轮必被破坏、玩家脱离空间索引一个审计周期且首轮必败。重注册
+                // 自身会把实体重新 section.add，清理与重注册必须成对出现。
                 if (!((before.healthyMask & ContainerAuditor.A_LOOKUP) != 0
                     && (before.healthyMask & ContainerAuditor.A_SECTION) != 0)) {
+                    // 第 0.5 步：旧 section 身份清理（防双份）——对实体所在 chunk 的全部已存在
+                    // section 扫描，按 == 身份移除残留条目（覆盖"只清了 tick/UUID 表没动 section"
+                    // 与"实体坐标已变、残留躺在旧坐标 section"两种情况；ClassInstanceMultiMap
+                    // 为 identity 语义，按 == 移除恰好）
+                    EntitySectionStorageCleaner.cleanCurrentChunkSections(rawPesm, player);
                     ((PesmFieldAccessor) (Object) rawPesm).adventure_power$getKnownUuids().remove(uuid);
                     // EntityLookup 预清（七轮评审 P1）：EntityLookup.add 在 byUuid 已含同 UUID
                     // 时 warn 后直接 return（byId 不写）——"byUuid 残留+byId 被抹"形态不预清
@@ -245,18 +289,21 @@ public final class ContainerRebuilder {
                 }
 
                 // 第 6 步：players 表直补（公共方法直返字段本体，直改生效）
-                // 审查修 P1：必须"先按 == 去重、再补一份"——本步之前重注册链的
+                // 审查修 P1：必须"先按身份去重、再补一份"——本步之前重注册链的
                 // ServerLevel$EntityCallbacks.onTrackingStart 对 ServerPlayer 是**无条件**
                 // players.add（字节码实证：直接 List.add，无任何 contains 判断），而
                 // onTrackingEnd 只有 List.remove(Object) 删第一处、ServerLevel 内再无其它
                 // remove 点 → 重复条目跨换维度/登出永久残留（幽灵玩家：getPlayers(pred)/
                 // sendParticles/wakeUpAllPlayers/updateSleepingPlayerList 重复消费，登出后
-                // 残留 ServerPlayer 强引用泄漏）。审计 A8 只查 contains，永远发现不了重复。
+                // 残留 ServerPlayer 强引用泄漏）。
                 // 原实现因 ChunkMap.addEntity 在首段抛 already-tracked 而根本走不到
                 // onTrackingStart，第 3 步预清后该路径变得可达（第 5 步的 onTrackingStart
-                // 补建同理），故在此统一收口。removeIf 按身份删全部重复，幂等
+                // 补建同理），故在此统一收口。
+                // 审查修 CTR-01：按 UUID 覆盖式收口（移除当前实例的重复条目 + 同 UUID 但
+                // 不同 entity id 的旧实例，再放入当前实例恰一份），与审计 A8 的按 UUID
+                // 判定同口径；只按 == 删不掉旧实例。
                 List<ServerPlayer> levelPlayers = level.players();
-                levelPlayers.removeIf(p -> p == player);
+                levelPlayers.removeIf(p -> p == player || (p != null && uuid.equals(p.getUUID())));
                 levelPlayers.add(player);
                 // 复查补：vanilla 的 onTrackingStart 在 `players.add` 之后会调
                 // updateSleepingPlayerList() 重算 SleepStatus；本条去重改动了同一列表，
@@ -264,21 +311,27 @@ public final class ContainerRebuilder {
                 // （仅影响睡眠投票计数，直到下次列表变动自纠）
                 level.updateSleepingPlayerList();
 
-                // 第 7 步：PlayerList 名册直补（vp 连招腿②）——playersByUUID 同步重塞保
-                // 双表一致；已有条目跳过。反射不可用回退公共 getPlayers()（同为直返字段本体）
+                // 第 7 步：PlayerList 名册直补（vp 连招腿②）——审查修 CTR-01/CTR-03：
+                // 1) 按 UUID 覆盖式收口：移除重复条目与同 UUID 的旧实例（不同 entity id），
+                //    再放入当前实例，确保名册恰好一份且就是当前实例（对应 A9 判据）；
+                // 2) 只写 PlayerListFields.players() 返回的真实可写 players 字段——字段名
+                //    反射失败时它按结构兜底定位真实表；仍不可用返回 null，此时跳过写侧
+                //    （绝不写 getPlayers() 的 Collections.unmodifiableList 只读视图，
+                //    add/removeIf 必抛 UnsupportedOperationException 并中断整个重建）。
                 PlayerList playerList = level.getServer().getPlayerList();
                 List<ServerPlayer> roster = PlayerListFields.players(playerList);
-                if (roster == null) roster = playerList.getPlayers();
-                if (!roster.contains(player)) {
+                if (roster != null) {
+                    roster.removeIf(p -> p == player || (p != null && uuid.equals(p.getUUID())));
                     roster.add(player);
                 }
                 Map<UUID, ServerPlayer> byUuid = PlayerListFields.playersByUUID(playerList);
-                if (byUuid != null && !byUuid.containsKey(uuid)) {
+                if (byUuid != null) {
+                    // 覆盖式写入：缺失、旧同 UUID 实例或错误映射都归位到当前实例
                     byUuid.put(uuid, player);
                 }
             }
             // 一级缺失（仅 A1/A2 异常）不走上面分支，直接落尾步轻修复
-            //（A2 removalReason 归位：第 0 步 player.revive() 的 unsetRemoved 已顺带置 null，
+            //（A2 removalReason 归位：第 0.1 步 player.revive() 的 unsetRemoved 已顺带置 null，
             //  tick 自检①作为该字段被再次直写时的后续防线——复查修 P3-4 注释对齐）
 
             // ========== 第 1 步（公共尾步）：Callback 手工重建——缺失或换装 ==========
@@ -327,6 +380,9 @@ public final class ContainerRebuilder {
 
     /**
      * 第 0.5 步旧 section 身份清理（按 == 移除当前 chunk 各 section 的本实体残留）。
+     * <p>
+     * 只由重注册分支调用（与 {@code addNewEntityWithoutEvent} 成对，CTR-02）：A4/A5 健康、
+     * 仅需直补其它容器项时不触碰 section，避免把健康的 A5 删掉。
      * <p>
      * P3-6 已知边界（明示）：只扫<b>当前 chunk</b>——"对手先移位（把实体挪到别的 chunk）
      * 再抹除"组合下，旧残留躺在<b>其他 chunk</b> 的 section 里扫不到，且审计 A5 只查

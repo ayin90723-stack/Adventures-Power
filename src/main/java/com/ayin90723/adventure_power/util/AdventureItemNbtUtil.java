@@ -10,7 +10,11 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * 冒险饰品 NBT 工具 - 物品 NBT 扫描/同步/迁移/替换。
@@ -47,26 +51,43 @@ public final class AdventureItemNbtUtil {
     /**
      * 从全身物品（背包/盔甲/副手/Curios）中的冒险饰品 NBT 恢复 Capability 里程碑状态。
      * 用于维度切换/登录时 Capability 数据丢失的兜底恢复。
+     * <p>
+     * 审查修 P2-34（PRG-02）：
+     * <ul>
+     *   <li>持有「冒险的终点」本身即全解锁强证据，判定移出 anyMilestone 块——即使物品 NBT
+     *       没有任何当前注册表内里程碑键、注册表为空/全部改名，也恢复 fullyUnlocked；</li>
+     *   <li>物品 NBT 中 {@code MME_Milestone_*} 前缀键全量扫描（含注册表外死 ID）并回灌
+     *       {@link IAdventureProgress#unlockMilestone(String)}——死 ID 由 Capability 原样保留，
+     *       数据包恢复后继续计入进度，不再只读当前注册表 live ID。</li>
+     * </ul>
      *
-     * @return true 表示成功恢复了至少一个里程碑
+     * @return true 表示恢复了至少一个里程碑/指令解锁记录，或凭「冒险的终点」恢复了全解锁
      */
     public static boolean recoverProgressFromItems(Player player, IAdventureProgress progress) {
         List<Milestone> all = MilestoneRegistry.getAll();
-        boolean[] found = new boolean[all.size()];
-        java.util.Map<String, Integer> granted = new java.util.HashMap<>();
-        scanAllItemsForMilestones(player, found, granted);
-        boolean anyMilestone = false;
-        for (int i = 0; i < all.size(); i++) {
-            if (found[i]) {
-                progress.unlockMilestone(all.get(i).id());
-                anyMilestone = true;
-            }
+        // 当前注册表 live ID 的 NBT 键 → 原始 id，键扫描时优先按精确 id 还原（避免首字母大小写歧义）
+        Map<String, String> liveIdByKey = new HashMap<>();
+        for (Milestone m : all) {
+            liveIdByKey.put(PersistentDataKeys.milestoneNbtKey(m.id()), m.id());
+        }
+        Set<String> foundIds = new HashSet<>();
+        Map<String, Integer> granted = new HashMap<>();
+        scanAllItemsForMilestones(player, liveIdByKey, foundIds, granted);
+        for (String id : foundIds) {
+            progress.unlockMilestone(id);
         }
         // 指令后门解锁记录同样纳入第三层备份恢复（含解锁时刻里程碑数，保证 count 平移精确）
-        for (java.util.Map.Entry<String, Integer> e : granted.entrySet()) {
+        for (Map.Entry<String, Integer> e : granted.entrySet()) {
             progress.setCommandGrantedAtCount(e.getKey(), e.getValue());
-            anyMilestone = true;
         }
+        // 审查修 P2-34（PRG-02）：持「冒险的终点」的强证据判据移出 anyMilestone 块——
+        // 持终点本身即全解锁，与注册表规模/内容无关（物品无任何可识别里程碑键、注册表为空/
+        // 全部改名时同样恢复 fullyUnlocked；此前被包在 anyMilestone 内，空注册表发出的终点永不进入）。
+        boolean hasAdventureEnd = playerHasAdventureEnd(player);
+        if (hasAdventureEnd) {
+            progress.activateFullyUnlocked();
+        }
+        boolean anyMilestone = hasAdventureEnd || !foundIds.isEmpty() || !granted.isEmpty();
         if (anyMilestone) {
             progress.activateAdventurer();
             // 审查修 P3#2：注册表为空（里程碑系统 enabled:false）时 all.size()==0，
@@ -74,20 +95,15 @@ public final class AdventureItemNbtUtil {
             // 违背"永不回退"不变式）——空注册表跳过全解锁判定
             // 审查修 P3#5：玩家佩戴"冒险的终点"本身即全解锁的强证据，直接恢复
             // fullyUnlocked（数据包扩张 10→12 + capability 损毁叠加时，10 < 12 的
-            // 数量判定会永远丢失觉醒状态）
-            // 审查修 v1.4.9.10：原条件「all.isEmpty() && 持终点」把强证据判据挂进了"注册表为空"
-            // 分支——数据包扩张（10→12）/里程碑被禁后注册表非空，持终点玩家仍只走下面的数量判定，
-            // 觉醒状态丢失（正是 P3#5 注释描述的场景）。持「冒险的终点」本身即全解锁，与注册表
-            // 规模无关；数量判定保留在下方作为另一条证据路径。
-            if (playerHasAdventureEnd(player)) {
-                progress.activateFullyUnlocked();
-            }
+            // 数量判定会永远丢失觉醒状态）——已在上方以 hasAdventureEnd 独立判定，
+            // 与注册表规模无关；数量判定保留在下方作为另一条证据路径。
             if (!all.isEmpty() && progress.getUnlockedMilestoneCount() >= all.size()) {
                 progress.activateFullyUnlocked();
             }
             if (progress.isFullyUnlocked()) {
                 // 恢复路径同时升级饰品：持有「开始」的全部解锁玩家替换为「终点」
                 //（与 grantMilestone 的级联行为一致；无饰品时 replaceBeginWithEnd 无操作）
+                // PRG-07：恢复路径属于普通路径，保留「饰品进化」提示（silent=false）
                 replaceBeginWithEnd(player);
             }
             syncAllAdventureItemNbt(player, progress);
@@ -95,21 +111,31 @@ public final class AdventureItemNbtUtil {
         return anyMilestone;
     }
 
-    private static void scanAllItemsForMilestones(Player player, boolean[] found, java.util.Map<String, Integer> grantedOut) {
-        List<Milestone> all = MilestoneRegistry.getAll();
+    private static void scanAllItemsForMilestones(Player player, Map<String, String> liveIdByKey,
+                                                  Set<String> foundIds, Map<String, Integer> grantedOut) {
         ItemInventoryHelper.forEachAdventureSlot(player, stack ->
-            scanItemForMilestones(stack, all, found, grantedOut));
+            scanItemForMilestones(stack, liveIdByKey, foundIds, grantedOut));
     }
 
-    private static void scanItemForMilestones(ItemStack stack, List<Milestone> all, boolean[] found,
-                                              java.util.Map<String, Integer> grantedOut) {
+    private static void scanItemForMilestones(ItemStack stack, Map<String, String> liveIdByKey,
+                                              Set<String> foundIds, Map<String, Integer> grantedOut) {
         if (!stack.is(ModItems.ADVENTURE_BEGIN.get()) && !stack.is(ModItems.ADVENTURE_END.get())) return;
         migrateOldStage(stack);
         CompoundTag tag = stack.getOrCreateTag();
-        for (int i = 0; i < all.size(); i++) {
-            if (tag.getBoolean(PersistentDataKeys.milestoneNbtKey(all.get(i).id()))) {
-                found[i] = true;
+        // 全量扫描里程碑键：当前注册表内 live 键优先按原始 id 还原；其余同前缀键为数据包缩水/
+        // 改名后遗留的死 ID（writeMilestonesToStack 对死 ID 回写 true），同样回灌进度。
+        // 死 ID 无法从 NBT 键反推首字母原始大小写，按 id 约定（小写）还原为首字母小写。
+        for (String key : tag.getAllKeys()) {
+            if (!key.startsWith(PersistentDataKeys.MILESTONE_KEY_PREFIX)) continue;
+            if (!tag.getBoolean(key)) continue;
+            String liveId = liveIdByKey.get(key);
+            if (liveId != null) {
+                foundIds.add(liveId);
+                continue;
             }
+            String raw = key.substring(PersistentDataKeys.MILESTONE_KEY_PREFIX.length());
+            if (raw.isEmpty()) continue;
+            foundIds.add(Character.toLowerCase(raw.charAt(0)) + raw.substring(1));
         }
         // 指令后门解锁记录（id -> 解锁时刻里程碑数）
         CompoundTag grantedTag = tag.getCompound(PersistentDataKeys.COMMAND_GRANTED_KEY);
@@ -189,13 +215,26 @@ public final class AdventureItemNbtUtil {
 
     // ===== 冒险饰品替换 =====
 
-    /** 全里程碑达成时，将冒险的开始替换为冒险的终点。
+    /** 全里程碑达成时，将冒险的开始替换为冒险的终点（保留聊天栏「饰品进化」提示）。
      *  搜索顺序：Curios -> 背包 -> 盔甲 -> 副手。
      *  v1.4.0：替换<b>全部</b>实例（此前只替换第一份）——创造模式取出的多份
      *  冒险的开始会全部升级为终点，避免「终点仅通过替换获得」语义下多份 begin 残留；
      *  每份替换独立 {@code new ItemStack}（v1.4.0 二次审查：共享实例会让多个槽位
-     *  指向同一对象，存在物品复制路径） */
+     *  指向同一对象，存在物品复制路径）。
+     *  <p>审查修 PRG-07：本重载等价于 {@code replaceBeginWithEnd(player, false)}（普通解锁/
+     *  恢复路径原有提示不变）；静默补回路径使用带 silent 的重载。 */
     public static void replaceBeginWithEnd(Player player) {
+        replaceBeginWithEnd(player, false);
+    }
+
+    /**
+     * 带静默开关的冒险饰品替换（审查修 PRG-07）。
+     *
+     * @param silent true 时不发送聊天栏「饰品进化」消息（{@code grantMilestone(..., silent=true)}
+     *               补回/静默授予路径经 {@code activateFinalStageIfReady(player, progress, true)} 传入；
+     *               物品替换本身照常执行，普通解锁/恢复路径传 false 保持原有提示）
+     */
+    public static void replaceBeginWithEnd(Player player, boolean silent) {
         boolean[] replaced = {false};
 
         // 1. 优先搜索 Curios 槽位（正常佩戴位置），替换全部 begin
@@ -213,7 +252,7 @@ public final class AdventureItemNbtUtil {
             replaced[0] |= replaceAllInList(list);
         });
 
-        if (replaced[0]) {
+        if (replaced[0] && !silent) {
             player.displayClientMessage(
                 Component.translatable("msg.adventure_power.curio_evolved"),
                 false);

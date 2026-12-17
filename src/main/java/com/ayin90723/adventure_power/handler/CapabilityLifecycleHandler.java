@@ -101,6 +101,16 @@ public class CapabilityLifecycleHandler {
         // 新玩家从磁盘继承旧 true 标记导致残留）
         newPlayer.getPersistentData().putBoolean(PersistentDataKeys.SURVIVE_NIGHT_KEY,
             oldPlayer.getPersistentData().getBoolean(PersistentDataKeys.SURVIVE_NIGHT_KEY));
+        // 一次性发放标记转移（根级 persistentData，Forge Clone 只复制 PlayerPersisted 子标签）：
+        // 与 PlayerStateHandler.onPlayerClone 的根级键清单同步补齐，两处都写（幂等、不依赖监听器顺序）
+        CompoundTag oldPersistData = oldPlayer.getPersistentData();
+        if (oldPersistData.contains(PersistentDataKeys.ADVENTURE_ITEM_GRANTED)) {
+            newPlayer.getPersistentData().putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED,
+                oldPersistData.getBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED));
+        }
+        // 全视之眼隐藏夜视来源标记随 Clone 转移（死亡时旧效果已随死亡清除，不携带陈旧标记）
+        AllSeeingHandler.transferAppliedMarker(oldPlayer, newPlayer, event.isWasDeath());
+
         // 影杀影子血量过期时间同样平移（攻击者 level 切换后过期判定基准变化——
         // 不平移会导致下界积累的影子血量进主世界立即过期，或主世界的永不过期）
         if (timeDelta != 0) {
@@ -263,9 +273,14 @@ public class CapabilityLifecycleHandler {
                 // 完全解锁 -> 应持有冒险的终点：已持有终点则 OK；持有「开始」则升级替换
                 //（迁移/恢复路径的玩家仍持开始不升级的自愈，与 grantMilestone 级联行为一致）；
                 // 都无则补发终点
-                if (AdventureItemNbtUtil.playerHasAdventureEnd(player)) return;
+                if (AdventureItemNbtUtil.playerHasAdventureEnd(player)) {
+                    // 已持终点（含老存档无标记）：补置一次性标记，防「放箱子→死亡 Clone→重登」再补发
+                    player.getPersistentData().putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED, true);
+                    return;
+                }
                 if (AdventureItemNbtUtil.playerHasAdventureItem(player)) {
                     AdventureItemNbtUtil.replaceBeginWithEnd(player);
+                    player.getPersistentData().putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED, true);
                     return;
                 }
                 // 审查修 v1.4.9.10：已自动补发过一次则不再补发——原实现只查背包，
@@ -283,7 +298,11 @@ public class CapabilityLifecycleHandler {
 
             if (progress.isAdventurer()) {
                 // 冒险者 -> 应持有冒险的开始，丢失则补发
-                if (AdventureItemNbtUtil.playerHasAdventureItem(player)) return;
+                if (AdventureItemNbtUtil.playerHasAdventureItem(player)) {
+                    // 已持物早退同样补置一次性标记（老存档首登后即进入防复制保护）
+                    player.getPersistentData().putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED, true);
+                    return;
+                }
                 // 审查修 v1.4.9.10：同上——自动补发只放行一次（防复制）
                 if (player.getPersistentData().getBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED)) return;
                 ItemStack beginStack = new ItemStack(ModItems.ADVENTURE_BEGIN.get());
@@ -297,7 +316,11 @@ public class CapabilityLifecycleHandler {
 
             // 未激活冒险者 -> 首次发放（用 GOT_BEGIN_KEY 防止重复）
             CompoundTag persistent = player.getPersistentData();
-            if (persistent.getBoolean(PersistentDataKeys.GOT_BEGIN_KEY)) return;
+            if (persistent.getBoolean(PersistentDataKeys.GOT_BEGIN_KEY)) {
+                // 首次发放已完成（含旧版存档只有 GOT_BEGIN_KEY 的情况）：同步补置一次性标记
+                persistent.putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED, true);
+                return;
+            }
             if (AdventureItemNbtUtil.playerHasAdventureItem(player)) {
                 persistent.putBoolean(PersistentDataKeys.GOT_BEGIN_KEY, true);
                 // 审查修 v1.4.9.10：首次发放链同步置「已发放」标记（自动补发链一次性判据）

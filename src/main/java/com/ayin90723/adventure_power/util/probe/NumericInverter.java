@@ -73,6 +73,9 @@ final class NumericInverter {
         double slope;
         /** 快照（进入求解时的初值，全量回滚用）。 */
         Object snapshot;
+        /** 审查修 v1.4.9.11（P3 ENG-06）：是否真正写入过本字段（反射 set 成功后才置真）——
+         *  只回滚写过的 Cell，final/不可写字段从未写入不参与回滚、不刷 ERROR。 */
+        boolean written;
 
         Cell(Field field, Object owner) {
             this.field = field;
@@ -93,6 +96,7 @@ final class NumericInverter {
             else if (ft == Double.class) field.set(owner, v);
             else if (ft == Integer.class) field.set(owner, (int) Math.round(v));
             else field.set(owner, Math.round(v));  // Long
+            written = true;
         }
 
         double doubleValue() throws IllegalAccessException {
@@ -282,12 +286,13 @@ final class NumericInverter {
         }
     }
 
-    /** 快路径失败还原：把已写入的 Cell 按各自 snapshot 逆序还原（全量求解快照的应是命中前原值）。 */
+    /** 快路径失败还原：只还原真正写入过的 Cell（written）；未写入的跳过。 */
     private static void restoreCells(List<Cell> live) {
         for (int i = live.size() - 1; i >= 0; i--) {
             Cell c = live.get(i);
+            if (!c.written || c.snapshot == null) continue;
             try {
-                if (c.snapshot != null) c.field.set(c.owner, c.snapshot);
+                c.field.set(c.owner, c.snapshot);
             } catch (Exception ignored) {
             }
         }
@@ -349,6 +354,9 @@ final class NumericInverter {
                 boolean numeric = ft == float.class || ft == double.class || ft == int.class || ft == long.class
                     || ft == Float.class || ft == Double.class || ft == Integer.class || ft == Long.class;
                 if (!numeric) continue;
+                // 审查修 v1.4.9.11（P3 ENG-06）：final 数值字段（static final 常量 / record 分量）
+                // 反射不可写，收集期直接排除——不扰动、不进入回滚，避免每条失败 L5 刷 ERROR
+                if (Modifier.isFinal(f.getModifiers())) continue;
                 if (excluded.contains(f)) continue;
                 boolean isStatic = Modifier.isStatic(f.getModifiers());
                 if (isStatic && !staticSeen.add(f)) continue;
@@ -519,10 +527,11 @@ final class NumericInverter {
 
     // ==================== 回滚 ====================
 
-    /** 全量回滚（逆序）：回滚失败的 Cell 记 ERROR（防字段永久污染）。 */
+    /** 全量回滚（逆序）：只还原本轮真正写入过的 Cell（written），未写入的跳过；还原失败记 ERROR。 */
     private static void rollback(List<Cell> cells) {
         for (int i = cells.size() - 1; i >= 0; i--) {
             Cell c = cells.get(i);
+            if (!c.written || c.snapshot == null) continue;
             try {
                 c.field.set(c.owner, c.snapshot);
             } catch (Exception e) {

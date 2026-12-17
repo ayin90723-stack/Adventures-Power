@@ -1,6 +1,7 @@
 package com.ayin90723.adventure_power.util;
 
 import com.ayin90723.adventure_power.config.ModConfig;
+import com.ayin90723.adventure_power.mixin.LivingEntityFieldsAccessor;
 import com.ayin90723.adventure_power.util.DebugLog.EngineCaller;
 import com.ayin90723.adventure_power.util.probe.PendingVerifyRegistry;
 import com.mojang.logging.LogUtils;
@@ -11,8 +12,11 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.level.GameRules;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import org.slf4j.Logger;
@@ -31,9 +35,10 @@ import java.lang.reflect.Method;
  * <b>禁止</b>调本类——强移善后 = 处决语义（v1.4.5 收敛方案被否的边界就在这里）。
  *
  * <h3>各段不幂等</h3>
- * ④事件 post/②强制掉装备/③dropAllDeathLoot 双跑即双事件双掉落（七轮双善后 bug 同型；
- * ⑨ 兜底确认自带重写除外）——防双跑靠调用方契约：{@code GateOracle.tryOpen} 返回 FAILED
- * 时善后已由 finalizeFallback 在其内部跑过，调用方直接 return 勿再调。
+ * ④事件 post/②③战利品双跑即双事件双掉落（七轮双善后 bug 同型；⑨ 兜底确认自带重写除外）
+ * ——防双跑靠调用方契约：{@code GateOracle.tryOpen} 返回 FAILED 时善后已由 finalizeFallback
+ * 在其内部跑过，调用方直接 return 勿再调。dead=true 时事件/掉落段被幂等跳过（P1-4）；
+ * 审查修 v1.4.9.11（P2-16）：dead 守卫只跳过事件/掉落，不整体跳过移除链。
  */
 public final class ExecutionFinalizer {
 
@@ -44,6 +49,32 @@ public final class ExecutionFinalizer {
         HealthUtil.reflectMethod(LivingEntity.class, "m_6668_", "dropAllDeathLoot", DamageSource.class);
 
     private ExecutionFinalizer() {
+    }
+
+    /**
+     * 处决善后的残留装备兜底（审查修 v1.4.9.11 P2-17/CMB-08）：先由原版
+     * {@code dropAllDeathLoot} 按原版规则处理（含 Mob 的消逝诅咒、装备掉率、
+     * 是否玩家击杀、doMobLoot/战利品表），本方法只处理其后仍留在槽位中的装备：
+     * <ul>
+     *   <li>Mob（且原版反射可用）：{@code Mob.dropCustomDeathLoot} 已逐槽裁决，残留即
+     *       "原版规则决定不掉"（消逝诅咒/掉率未命中/非玩家击杀/doMobLoot=false 等）——
+     *       只清槽不补掉，避免绕过规则或重复生成；</li>
+     *   <li>非 Mob（原版 {@code dropEquipment/dropCustomDeathLoot} 为空实现）或反射不可用：
+     *       原版未处理到这些槽位，强制补掉并清槽；仍尊重消逝诅咒（销毁不落地）与
+     *       {@code doMobLoot=false}（不落地）。</li>
+     * </ul>
+     */
+    private static void forceDropResidualEquipment(LivingEntity target) {
+        boolean vanillaMobHandled = target instanceof Mob && DROP_ALL_DEATH_LOOT != null;
+        boolean doMobLoot = target.level().getGameRules().getBoolean(GameRules.RULE_DOMOBLOOT);
+        for (EquipmentSlot slot : EquipmentSlot.values()) {
+            ItemStack equipment = target.getItemBySlot(slot);
+            if (equipment.isEmpty()) continue;
+            target.setItemSlot(slot, ItemStack.EMPTY);
+            if (vanillaMobHandled) continue;
+            if (!doMobLoot || EnchantmentHelper.hasVanishingCurse(equipment)) continue;
+            target.spawnAtLocation(equipment.copy());
+        }
     }
 
     /**
@@ -74,37 +105,44 @@ public final class ExecutionFinalizer {
             return;
         }
         // 审查修 v1.4.9.10：dead 字段判据（与 DeathFinalizer:68 同口径）——die 已执行、
-        // 实体尚未移除的死亡动画窗口里 isRemoved 仍 false，原判据会二次发死亡事件/二次掉落
-        if (((com.ayin90723.adventure_power.mixin.LivingEntityFieldsAccessor) target)
-                .adventure_power$isDead()) {
-            DebugLog.deathFinalize(caller, "[处决善后] 死亡流程已启动（dead=true），跳过善后 target={}", target);
-            return;
-        }
-
-        // ④ 手动 post LivingDeathEvent（墓碑/任务模组可正常处理）—— v1.4.9.5 顺序对齐
-        //     原版 die：原版先 post 事件（可被取消，监听器在回调里看到装备未卸/掉落未落地
-        //     的实体、可改写掉落）再 dropAllDeathLoot；此前先掉落后事件与原版相反，
-        //     LootModifier/统计类监听器语义漂移
-        // ② 强制掉落全套装备 + ③ 反射调用 dropAllDeathLoot（触发战利品表 /
-        //     LivingDropsEvent / LootModifier）+ ⑤ 善后清理 —— 战利品/事件段失败不阻断移除
-        try {
-            MinecraftForge.EVENT_BUS.post(new LivingDeathEvent(target, source));
-        } catch (Exception e) {
-            LOGGER.error("[ExecutionFinalizer] 死亡事件段失败（④），继续移除链 target={}", target, e);
-        }
-        try {
-            for (EquipmentSlot slot : EquipmentSlot.values()) {
-                ItemStack equipment = target.getItemBySlot(slot);
-                if (!equipment.isEmpty()) {
-                    target.spawnAtLocation(equipment.copy());
-                    target.setItemSlot(slot, ItemStack.EMPTY);
+        // 实体尚未移除的死亡动画窗口里 isRemoved 仍 false，原判据会二次发死亡事件/二次掉落。
+        // 审查修 v1.4.9.11（P2-16/CMB-07/DIF-06）：dead 守卫只跳过事件/掉落，不整体 return：
+        //  · dead=true 且血量<=0：正常死亡流程推进（原版 tickDeath 会接管移除），整体跳过；
+        //  · dead=true 但血量>0 且未移除（被回血/外部只写 dead 的“活死人”）：事件/掉落已由
+        //    首次 die() 执行过，跳过事件/掉落；但 isDeadOrDying=false 使 tickDeath 不推进，
+        //    必须继续移除链/客户端包/容器抹除，否则目标永久残留、影杀/禁疗终局失效。
+        boolean deadFlag = ((LivingEntityFieldsAccessor) target).adventure_power$isDead();
+        if (deadFlag) {
+            if (target.getHealth() <= 0.0F) {
+                DebugLog.deathFinalize(caller, "[处决善后] 死亡流程正常推进（dead=true 且血量<=0），跳过事件/掉落与移除链，由原版 tickDeath 收尾 target={}", target);
+                return;
+            }
+            DebugLog.deathFinalize(caller, "[处决善后] dead=true 但血量仍>0（死亡流程未推进），跳过事件/掉落，继续移除链 target={}", target);
+        } else {
+            // ④ 手动 post LivingDeathEvent（墓碑/任务模组可正常处理）—— v1.4.9.5 顺序对齐
+            //     原版 die：原版先 post 事件（可被取消，监听器在回调里看到装备未卸/掉落未落地
+            //     的实体、可改写掉落）再 dropAllDeathLoot；此前先掉落后事件与原版相反，
+            //     LootModifier/统计类监听器语义漂移
+            // ②③ 先反射调用原版 dropAllDeathLoot（战利品表/装备掉率/消逝诅咒/doMobLoot/
+            //     LivingDropsEvent / LootModifier 全按原版规则结算），再仅对残留槽位兜底补掉；
+            //     战利品/事件段失败不阻断移除
+            try {
+                MinecraftForge.EVENT_BUS.post(new LivingDeathEvent(target, source));
+            } catch (Exception e) {
+                LOGGER.error("[ExecutionFinalizer] 死亡事件段失败（④），继续移除链 target={}", target, e);
+            }
+            try {
+                if (DROP_ALL_DEATH_LOOT != null) {
+                    DROP_ALL_DEATH_LOOT.invoke(target, source);
                 }
+            } catch (Exception e) {
+                LOGGER.error("[ExecutionFinalizer] 原版战利品结算失败（③），继续残留装备兜底 target={}", target, e);
             }
-            if (DROP_ALL_DEATH_LOOT != null) {
-                DROP_ALL_DEATH_LOOT.invoke(target, source);
+            try {
+                forceDropResidualEquipment(target);
+            } catch (Exception e) {
+                LOGGER.error("[ExecutionFinalizer] 残留装备兜底失败（②），继续移除链 target={}", target, e);
             }
-        } catch (Exception e) {
-            LOGGER.error("[ExecutionFinalizer] 战利品段失败（②③），继续移除链 target={}", target, e);
         }
         try {
             target.unRide();

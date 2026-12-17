@@ -78,7 +78,7 @@ public class JumpInputHandler {
             && !player.onClimbable()    // 攀爬（梯子/藤蔓）不触发二段跳
             && clientJumpsUsed < 1) {
 
-            // 客户端预测：Y 直接覆盖（与服务端同公式），御风在觉醒+疾跑时附加冲刺
+            // 客户端预测：Y 直接覆盖（与服务端同公式；力度优先取服务端同步值，缺省回退本地配置），御风在觉醒+疾跑时附加冲刺
             float power = VoidStepMovement.calculateJumpPower(player);
             boolean dash = awakened && player.isSprinting();
             VoidStepMovement.applyJump(player, power, dash);
@@ -87,5 +87,12 @@ public class JumpInputHandler {
             // 发送请求到服务端（服务端只设 Y，不冲刺）
             NetworkHandler.sendDoubleJumpRequest();
         }
+    }
+
+    /** 断线/退出世界：清静态玩家引用与输入状态（由 ClientSessionEvents 调用，P2-41）。 */
+    static void resetClientSession() {
+        lastPlayer = null;
+        clientJumpsUsed = 0;
+        wasJumpDown = false;
     }
 }

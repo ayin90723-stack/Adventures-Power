@@ -1,15 +1,18 @@
 package com.ayin90723.adventure_power.util;
 
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.TamableAnimal;
+import net.minecraft.world.entity.OwnableEntity;
 
 /**
  * 友好火力保护 — 防止超模附魔误伤玩家自己驯服的生物。
  * <p>
- * 覆盖范围：所有继承 {@link TamableAnimal} 的生物，包括：
+ * 覆盖范围：所有实现 {@link OwnableEntity} 且有主人 UUID 的生物（原版驯服生物
+ * 均实现该接口；审查修 v1.4.9.11 由 TamableAnimal 放宽到 OwnableEntity），包括：
  * <ul>
- *   <li>原版：狼、猫、鹦鹉</li>
- *   <li>模组：车万女仆 (EntityMaid) 等</li>
+ *   <li>原版 TamableAnimal：狼、猫、鹦鹉</li>
+ *   <li>原版已驯服坐骑（AbstractHorse/Camel，非 TamableAnimal 但实现 OwnableEntity）：
+ *       马、驴、骡、羊驼、行商羊驼、骆驼</li>
+ *   <li>模组：车万女仆 (EntityMaid) 等实现 OwnableEntity 的驯服实体</li>
  * </ul>
  * <p>
  * 调用点（审查修 2026-09：原清单只列 3 处已过期，改为按"统一入口 + 目标集 filter"两级口径）：
@@ -35,8 +38,10 @@ public class FriendlyFireProtection {
      * @return true 表示目标是攻击者驯服的生物，应阻止超模附魔效果
      */
     public static boolean isOwnerTarget(LivingEntity attacker, LivingEntity target) {
-        if (target instanceof TamableAnimal tamable) {
-            java.util.UUID ownerUUID = tamable.getOwnerUUID();
+        // 审查修 v1.4.9.11（CMB-09）：TamableAnimal 已实现 OwnableEntity，统一按 OwnableEntity
+        // 取主人 UUID，覆盖同样可驯服/已驯服却非 TamableAnimal 的马/驴/羊驼/骆驼等坐骑
+        if (target instanceof OwnableEntity ownable) {
+            java.util.UUID ownerUUID = ownable.getOwnerUUID();
             return ownerUUID != null && ownerUUID.equals(attacker.getUUID());
         }
         return false;

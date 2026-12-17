@@ -53,9 +53,11 @@ import java.util.WeakHashMap;
  *       非法降血直写洗回备份；rawHealth ≤ 0 / NaN / ±Infinity → 一律修复到备份（假死/NAN
  *       自愈），<b>零血分支优先于放行分支</b>——合法伤害打空血走"免死修复"而非"承伤同步"，
  *       备份永不被 0 污染（这是 die 兜底 backup&gt;0 门禁的前提）。</li>
- *   <li><b>合法伤害标记</b>：{@code LivingHurtEvent}（默认不收 canceled——被免疫/闪避的
- *       伤害不标记）记录 player UUID → gameTime。事件 post 点在 hurt() 方法体内，Mixin 层
- *       全部失效时事件总线照常工作，标记通道不受空转 patch 影响。</li>
+ *   <li><b>合法伤害标记</b>：{@code LivingHurtEvent}（{@link EventPriority#LOWEST} 优先级、
+ *       {@code receiveCanceled=false}，方法内复检 {@code isCanceled()}——被免疫/闪避及
+ *       低优先级监听器取消的伤害不标记，审查修 P2-21/DEF-06）记录 player UUID → gameTime。事件
+ *       post 点在 hurt() 方法体内，Mixin 层全部失效时事件总线照常工作，标记通道不受空转
+ *       patch 影响。</li>
  *   <li><b>存活性自检照搬 Mixin tick 自检</b>：①removalReason 字段直读非 null → 清除+修复
  *       ②NaN/Inf/零血修复 ④dead/deathTime 归位 + 垂死姿势归位 ⑥类指针守卫换回。
  *       Mixin 的 ③（isDeadOrDying 被 ASM 覆写否决）在事件层无对应物（调用仍会进覆写体），
@@ -94,20 +96,31 @@ public class TrueHealthHandler {
         if (!(event.getEntity() instanceof Player player)) return;
         if (player.level().isClientSide()) return;
 
-        AdventureProgressCapability.getAdventureProgress(player).ifPresent(progress -> {
-            if (!AbilityGate.isActive(progress, AbilityIds.TRUE_HEALTH)) return;
-            // 备份血量 <= 0 表示玩家确实该死（合法 hurt 路径已将备份归零），不干预
-            if (progress.getBackupHealth() <= 0.0F) return;
+        // 审查修 P2-19/DEF-02：两段式读取（读空→reviveCaps→重读）——外部 invalidateCaps
+        // 窗口内单段读取为空会使本道免死静默失效：死亡事件未被取消 → 死亡结算（掉落/统计/
+        // 消息）照常执行，而同一 tick 末的对账层又 twoStageProgress 恢复并修血，造成
+        // "死亡已结算但玩家还活着"。服务端玩家复用容器审计同款入口；非 ServerPlayer 自定义
+        // 子类退化原路径。
+        IAdventureProgress progress = player instanceof ServerPlayer sp
+            ? ContainerRebuilder.twoStageProgress(sp)
+            : AdventureProgressCapability.getAdventureProgress(player).orElse(null);
+        if (progress == null) return;
+        if (!AbilityGate.isActive(progress, AbilityIds.TRUE_HEALTH)) return;
+        float backup = progress.getBackupHealth();
+        // 审查修 P2-22/DEF-07：免死门禁统一「正数且有限」——backup <= 0 表示合法承伤已把备份
+        // 归零（确实该死）；NaN/+Inf 备份属外部污染，同样不得当作有效保护取消死亡：数据层
+        // special-float 检查会否决随后的回血写入，结果死亡事件被吞、死亡结算缺失而血量停在 0。
+        // 非有限备份由读取层/tick 对账从 DataItem 重建，此处直接放行死亡流程。
+        if (!(backup > 0.0F && Float.isFinite(backup))) return;
 
-            // v1.4.0 审查修复：cancel 前必须直写回血——cancel 只阻止 die() 方法体，
-            // 此时血量已被 actuallyHurt 归零，isDeadOrDying() 为 true，若无回血，
-            // 后续每 tick 走 tickDeath() 20 tick 后 remove(KILLED)。本层触发的前提是
-            // die() 的 Mixin 注入被绕过，同一 Mixin 的 tick 自检/remove 拦截大概率同样失效，
-            // 不回血 = 玩家断线式消失而非免死。与 DeathDefyHandler cancel 后回血同模式。
-            HealthUtil.setHealthDirect(player, progress.getBackupHealth());
-            player.deathTime = 0;
-            event.setCanceled(true);
-        });
+        // v1.4.0 审查修复：cancel 前必须直写回血——cancel 只阻止 die() 方法体，
+        // 此时血量已被 actuallyHurt 归零，isDeadOrDying() 为 true，若无回血，
+        // 后续每 tick 走 tickDeath() 20 tick 后 remove(KILLED)。本层触发的前提是
+        // die() 的 Mixin 注入被绕过，同一 Mixin 的 tick 自检/remove 拦截大概率同样失效，
+        // 不回血 = 玩家断线式消失而非免死。与 DeathDefyHandler cancel 后回血同模式。
+        HealthUtil.setHealthDirect(player, backup);
+        player.deathTime = 0;
+        event.setCanceled(true);
     }
 
     // ===== 第二道：血量对账 + 存活性自检 =====
@@ -115,9 +128,16 @@ public class TrueHealthHandler {
     /**
      * 合法 hurt 管线伤害标记：事件 post 点在 hurt() 方法体内（Mixin 空转不影响事件总线），
      * 未取消的承伤才标记（免疫/闪避 cancel 的伤害不落地，无需放行窗口）。
+     * <p>
+     * 审查修 P2-21/DEF-06：原默认 NORMAL 优先级会先于在 LOW/LOWEST 才取消承伤的第三方
+     * 监听器记录标记，使"被取消的承伤"仍进入 2 tick 放行窗口、把非法降血当合法承伤同步
+     * 备份。现降到 {@link EventPriority#LOWEST}（仍 {@code receiveCanceled=false}）并在
+     * 方法内复检 {@code isCanceled()}，使 LOW/LOWEST 才发生的取消能在标记前落地。残余边界：
+     * 同优先级更晚注册的监听器取消仍无法在本方法内感知（放行窗口仅 2 tick 且只影响降血备份同步）。
      */
-    @SubscribeEvent
+    @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void onLivingHurtRecord(LivingHurtEvent event) {
+        if (event.isCanceled()) return;
         if (!(event.getEntity() instanceof ServerPlayer player)) return;
         if (player.level().isClientSide()) return;
         LAST_LEGAL_HURT_TICK.put(player.getUUID(), player.level().getGameTime());

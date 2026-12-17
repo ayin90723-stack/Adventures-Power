@@ -7,6 +7,7 @@ import com.ayin90723.adventure_power.ability.AbilityRegistry;
 import com.ayin90723.adventure_power.ability.SoulQuenchAbility;
 import com.ayin90723.adventure_power.capability.AdventureProgressCapability;
 import com.ayin90723.adventure_power.capability.IAdventureProgress;
+import com.ayin90723.adventure_power.input.InputHandler;
 import com.ayin90723.adventure_power.milestone.Milestone;
 import com.ayin90723.adventure_power.network.NetworkHandler;
 import com.ayin90723.adventure_power.util.MilestoneRegistry;
@@ -168,6 +169,25 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
         refreshDisplayEffects();
     }
 
+    /**
+     * S2C 权威进度同步落地后的即时刷新（P2-39）：能力开关不再本地乐观改写，
+     * 服务端确认（或对限频丢弃请求的节流回发）到达后按最新 capability 重建当前 tab 视图；
+     * 悬停信息框缓存/快照一并失效，避免标题圆点沿用旧开关状态。
+     */
+    public void onProgressSync() {
+        if (this.minecraft == null || this.minecraft.player == null) return;
+        refreshBuffExtendEnabled();
+        infoBoxCache.clear();
+        abilityHoverProgressTick = -1;
+        if (currentTab == Tab.ABILITY) {
+            initAbilityData();
+            clampScroll();
+        } else if (currentTab == Tab.BUFF) {
+            refreshDisplayEffects();
+            clampScroll();
+        }
+    }
+
     private void switchTab(Tab tab) {
         this.currentTab = tab;
         this.scrollOffset = 0;
@@ -211,9 +231,12 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) return;
         for (MobEffectInstance effect : mc.player.getActiveEffects()) {
-            if (effect.getEffect().getCategory() == MobEffectCategory.BENEFICIAL) {
-                displayEffects.add(effect);
-            }
+            if (effect.getEffect().getCategory() != MobEffectCategory.BENEFICIAL) continue;
+            // P3 CLI-08：效果 ID 超过协议 64 字节上限时 BuffTogglePacket 无法编码/解码回同步——
+            // 跳过不可发送项（与黑名单同步同口径），避免展示点了必炸/永远无效的行
+            var effectKey = ForgeRegistries.MOB_EFFECTS.getKey(effect.getEffect());
+            if (effectKey == null || !NetworkHandler.isEncodableBuffId(effectKey.toString())) continue;
+            displayEffects.add(effect);
         }
         displayEffects.sort((a, b) -> Integer.compare(b.getDuration(), a.getDuration()));
         // 预计算显示名（含罗马数字）、注册表 key、剩余时间与状态文本，
@@ -856,6 +879,9 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        // P2-38：鼠标绑定的开屏键在 InputEvent.MouseButton 中同步开了本屏幕，Forge 随后仍会
+        // 把同一次按下派发到新屏幕——首行消费掉这次开屏点击，不让它穿透到标签/能力行/Buff 行
+        if (InputHandler.consumeOpeningClick(this, button)) return true;
         if (button == 0) {
             // 标签点击切换
             if (mouseY >= TAB_Y && mouseY <= TAB_Y + TAB_HEIGHT) {
@@ -891,10 +917,9 @@ public class AdventureMainScreen extends AbstractScrollableScreen {
             if (mouseX >= leftX && mouseX <= leftX + PANEL_WIDTH
                 && mouseY >= y - 1 && mouseY < y + ROW_HEIGHT - 1) {
                 String id = abilityEntries.get(i).getKey();
-                if (disabledAbilities.contains(id)) disabledAbilities.remove(id);
-                else disabledAbilities.add(id);
-                // 开关状态变化 -> 悬停信息框缓存失效（头部 ●/○ 图标固化在缓存条目中，
-                // 不失效会显示旧开关状态直到下一个 20 tick 快照基准）
+                // P2-39：不再本地乐观翻转 disabledAbilities——能力开关以服务端受理后的权威同步为准
+                // （ClientPacketActions.applyAdventureSync -> onProgressSync 即时重建；被 5 tick 限频
+                // 丢弃的合法请求也会收到服务端节流回发的权威状态，显示始终与服务端一致）
                 infoBoxCache.remove(id);
                 NetworkHandler.sendAbilityToggle(id);
                 return true;

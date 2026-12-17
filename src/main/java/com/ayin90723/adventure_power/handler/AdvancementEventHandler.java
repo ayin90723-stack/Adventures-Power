@@ -44,7 +44,8 @@ public class AdvancementEventHandler {
 
     /**
      * 补回遗漏的里程碑——玩家成为冒险者时，扫描所有已完成的原版成就，
-     * 将 Capability 中缺失的里程碑同步回来。静默同步，不播放音效。
+     * 将 Capability 中缺失的里程碑同步回来。静默同步：不播放音效/粒子/动作栏，
+     * 也不弹终点替换的聊天栏「饰品进化」消息（silent=true 贯穿 grantMilestone 与终点替换）。
      */
     public static void catchUpMissedMilestones(ServerPlayer player) {
         var progressOpt = AdventureProgressCapability.getAdventureProgress(player);
@@ -52,6 +53,8 @@ public class AdvancementEventHandler {
         var progress = progressOpt.get();
 
         boolean anyChanged = false;
+        // 审查修 P2-35（PRG-03）：本轮是否应消费夜间标记（循环结束后统一移除，见下）
+        boolean consumeNightMarker = false;
         for (Milestone m : MilestoneRegistry.getAll()) {
             if (progress.isMilestoneUnlocked(m.id())) continue;
             // 先检查 advancement
@@ -77,9 +80,17 @@ public class AdvancementEventHandler {
                     // 世界存活 ~19 分钟后恒真，条件退化为 isDay()——从未过夜的玩家白天
                     // 即被补发 first_night；且即便补上取模，23000~24000 日内段与 isDay()
                     //（%24000 < 12000）组合恒 false，原"黎明段"语义本就不可达
-                    case "survive_night" -> (!player.level().isNight()
-                        && player.getPersistentData().getBoolean(PersistentDataKeys.SURVIVE_NIGHT_KEY))
-                        || player.getStats().getValue(Stats.CUSTOM.get(Stats.SLEEP_IN_BED)) > 0;
+                    // 审查修 P2-35（PRG-03）：固定时间维度（下界/末地 hasFixedTime=true）
+                    // isNight() 恒 false，必须与 MilestoneTriggerManager.onTickSurviveNight 同口径
+                    // 显式排除，否则残留标记在登录 / /reload 补跑时无条件"过夜"解锁；
+                    // SLEEP_IN_BED 统计支路不依赖当前维度，保留。
+                    case "survive_night" -> {
+                        boolean fixedTime = player.level().dimensionType().hasFixedTime();
+                        boolean passedNightByMarker = !fixedTime && !player.level().isNight()
+                            && player.getPersistentData().getBoolean(PersistentDataKeys.SURVIVE_NIGHT_KEY);
+                        yield passedNightByMarker
+                            || player.getStats().getValue(Stats.CUSTOM.get(Stats.SLEEP_IN_BED)) > 0;
+                    }
                     case "y_below" -> player.getY() < (m.trigger().y() != null ? m.trigger().y() : 0);
                     case "first_death" -> player.getStats().getValue(Stats.CUSTOM.get(Stats.DEATHS)) > 0;
                     case "first_trade" -> player.getStats().getValue(Stats.CUSTOM.get(Stats.TALKED_TO_VILLAGER)) > 0;
@@ -99,9 +110,26 @@ public class AdvancementEventHandler {
                     // 补回可能一次命中多个里程碑，逐条播放音效/粒子/动作栏会刷屏；解锁、同步、
                     // 翱翔飞行、觉醒级联等副作用与正常授予一致）
                     AdventureProgressCapability.grantMilestone(player, m.id(), true);
+                    // 审查修 P2-35（PRG-03）：标记消费不在循环内立即执行（同轮可能命中多个
+                    // survive_night 里程碑，先消费会让后续条目读不到标记）——这里只登记：
+                    // 本条确实已解锁（grantMilestone 对非冒险者门禁早退时不计入）、非固定时间
+                    // 维度且当前为白天/非夜晚（与 MilestoneTriggerManager 白天消费分支同口径）。
+                    if (progress.isMilestoneUnlocked(m.id())
+                            && "survive_night".equals(m.trigger().type())
+                            && !player.level().dimensionType().hasFixedTime()
+                            && !player.level().isNight()) {
+                        consumeNightMarker = true;
+                    }
                     anyChanged = true;
                 }
             }
+        }
+
+        // 审查修 P2-35（PRG-03）：凭夜间标记补回成功后统一消费移除标记，避免残留期间
+        // 每次登录 / /reload 对新增 survive_night 里程碑反复立即补发；固定时间维度不动标记
+        // （保留到回主世界白天由 tick 路径消费）。
+        if (consumeNightMarker) {
+            player.getPersistentData().remove(PersistentDataKeys.SURVIVE_NIGHT_KEY);
         }
 
         if (anyChanged) {

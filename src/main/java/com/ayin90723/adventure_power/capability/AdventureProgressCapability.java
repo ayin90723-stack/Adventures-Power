@@ -24,6 +24,7 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectCategory;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
@@ -69,15 +70,32 @@ public class AdventureProgressCapability {
     public static final int PENDING_ABILITY = 2;
     public static final int PENDING_MILESTONE = 3;
     private static int pendingScreen = PENDING_NONE;
-    // 审查修 v1.4.9.10：pendingScreen 记录时刻（wall ms）——同步包迟到时超时作废，防无关场景突然开屏
+    // 审查修 v1.4.9.10：pendingScreen 记录时刻（单调时钟 System.nanoTime()）——同步包迟到时超时作废，
+    // 防无关场景突然开屏；审查修 CLI-06：由 wall clock 改为单调时钟，避免 NTP/手动校时跳变扭曲超时语义
     private static long pendingScreenAt = 0L;
+    /** 待开屏请求有效期：2 秒（纳秒，与 {@link System#nanoTime()} 同量纲；审查修 CLI-06） */
+    private static final long PENDING_SCREEN_TIMEOUT_NANOS = 2_000_000_000L;
 
     /** 客户端请求同步并计划打开屏幕 */
     public static void requestSyncAndOpenScreen(int screenType) {
         pendingScreen = screenType;
         // 审查修 v1.4.9.10：登记请求时刻（重复请求刷新时刻，取最新一次）
-        pendingScreenAt = System.currentTimeMillis();
+        pendingScreenAt = System.nanoTime();
         NetworkHandler.sendAdventureSyncRequest();
+    }
+
+    /**
+     * 清除待开屏请求（审查修 CLI-06）。
+     * <p>
+     * 供客户端登出清理（Forge 客户端登出事件监听器）调用：避免在 A 服/世界按 P 登记的 pending
+     * 残留到 B 服/世界，被新会话的登录同步包消费而误开面板。
+     * <p>
+     * 本类是双端 {@code @EventBusSubscriber} 类，只维护静态 pending 状态、零客户端类引用（Dist 安全）；
+     * 调用方监听器位于客户端专用类。
+     */
+    public static void clearPendingScreen() {
+        pendingScreen = PENDING_NONE;
+        pendingScreenAt = 0L;
     }
 
     /** 消费待开屏请求，返回待打开的屏幕类型（{@link #PENDING_NONE} = 无请求或已超时作废）。
@@ -95,9 +113,10 @@ public class AdventureProgressCapability {
         pendingScreen = PENDING_NONE;
         // 审查修 v1.4.9.10：超过 2 秒的待开屏请求作废——同步包迟到/重试到达时
         // 不再在无关场景（战斗中、别的界面刚关）突然弹出面板
+        // 审查修 CLI-06：单调时钟纳秒差（2 秒 = 2_000_000_000ns；nanoTime 可为负但差值语义不受影响）
         long requestedAt = pendingScreenAt;
         pendingScreenAt = 0L;
-        if (System.currentTimeMillis() - requestedAt > 2000L) {
+        if (System.nanoTime() - requestedAt > PENDING_SCREEN_TIMEOUT_NANOS) {
             return PENDING_NONE;
         }
         return type;
@@ -199,9 +218,10 @@ public class AdventureProgressCapability {
      * <p>
      * 补回遗漏路径（{@code AdvancementEventHandler.catchUpMissedMilestones}）此前直接调
      * {@link IAdventureProgress#unlockMilestone}，绕过本唯一入口——翱翔同步/觉醒级联/持久化
-     * 全靠调用方自补，易漂移。silent=true 仅静默玩家可感知的反馈（升级音效 / END_ROD 粒子 /
-     * 动作栏文案），其余副作用（解锁、持久化与客户端同步、翱翔飞行、觉醒级联）与正常授予完全
-     * 一致；补回可能一次命中多个里程碑，逐条播放反馈会刷屏。
+     * 全靠调用方自补，易漂移。silent=true 静默玩家可感知的反馈（升级音效 / END_ROD 粒子 /
+     * 动作栏文案 / 审查修 PRG-07：终点替换时的聊天栏「饰品进化」消息），其余副作用（解锁、
+     * 持久化与客户端同步、翱翔飞行、觉醒级联）与正常授予完全一致；补回可能一次命中多个
+     * 里程碑，逐条播放反馈会刷屏。
      */
     public static void grantMilestone(ServerPlayer player, String milestoneId, boolean silent) {
         getAdventureProgress(player).ifPresent(progress -> {
@@ -239,7 +259,8 @@ public class AdventureProgressCapability {
 
             // ★ 全部里程碑达成 -> 冒险的开始 自动替换为 冒险的终点 + 觉醒级联
             // 不限制最后一个里程碑必须是 ELYTRA，适应任意解锁顺序
-            activateFinalStageIfReady(player, progress);
+            // 审查修 PRG-07：silent 贯穿到终点替换（静默补回不弹「饰品进化」聊天栏消息）
+            activateFinalStageIfReady(player, progress, silent);
         });
     }
 
@@ -248,14 +269,26 @@ public class AdventureProgressCapability {
      * <p>
      * 所有解锁路径（grantMilestone / catchUpMissedMilestones / reload 广播）必须走此方法，
      * 否则 10/10 里程碑但觉醒永不激活、终点饰品永不替换，且无自愈路径。
+     * <p>本重载等价于 {@code activateFinalStageIfReady(player, progress, false)}（保留终点替换提示）。
      */
     public static void activateFinalStageIfReady(ServerPlayer player, IAdventureProgress progress) {
+        activateFinalStageIfReady(player, progress, false);
+    }
+
+    /**
+     * 带静默开关的第 11 阶段觉醒级联（审查修 PRG-07）。
+     *
+     * @param silent true 时终点替换不向玩家发送聊天栏「饰品进化」消息（由
+     *               {@link #grantMilestone(ServerPlayer, String, boolean)} 的 silent 参数传递，
+     *               供成就/触发器补回等静默路径使用）；false 保持普通解锁/恢复路径原有提示
+     */
+    public static void activateFinalStageIfReady(ServerPlayer player, IAdventureProgress progress, boolean silent) {
         // /reload 后注册表列表已替换，但 validUnlockedCount 是惰性缓存（仅在能力检查时重建）：
         // 先触发重建（isAbilityUnlocked 检测 registryHash 变更），否则陈旧计数会把
         // "数据包删除了玩家已解锁的里程碑"（真实 8/9）误判为全解锁——误激活不可撤销
         progress.isAbilityUnlocked(AbilityIds.AGILITY);
         if (progress.areAllMilestonesUnlocked() && !progress.isFullyUnlocked()) {
-            AdventureItemNbtUtil.replaceBeginWithEnd(player);
+            AdventureItemNbtUtil.replaceBeginWithEnd(player, silent);
             progress.activateFullyUnlocked();
             ScoreboardUtil.updateScoreboard(player, true);
             SyncUtil.syncCapabilityToPersistent(player, progress);
@@ -280,6 +313,13 @@ public class AdventureProgressCapability {
             if (!progress.isAbilityEnabled(AbilityIds.PERPETUAL_BLESSING)) return;
             MobEffect effect = event.getEffect();
             if (effect != null && effect.getCategory() == MobEffectCategory.BENEFICIAL) {
+                // 二次审验 AUDx-03：本模组全视之眼关闭/门禁失败后清理自身隐藏夜视时，
+                // 允许 Remove 事件放行——否则恩赐永驻取消移除，隐藏夜视永久残留且每 tick 重试。
+                if (effect == MobEffects.NIGHT_VISION
+                    && com.ayin90723.adventure_power.handler.AllSeeingHandler
+                        .allowsOwnCleanup(player, progress)) {
+                    return;
+                }
                 event.setCanceled(true);
             }
         });

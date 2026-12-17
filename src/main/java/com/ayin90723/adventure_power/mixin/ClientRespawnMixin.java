@@ -23,9 +23,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * （dead/deathTime/死亡姿态）+ 关闭画面——直接点「重生」同样原地恢复（服务端门禁
  * 拒绝生效，玩家坐标零偏移）。
  * <p>
- * 判据边界（审查修 v1.4.9.10 措辞纠偏）：清字段只改 dead/deathTime/pose 三个状态位，
- * <b>不改血量判据</b>——{@code isDeadOrDying()} 仍是 {@code getHealth()<=0 || dead}，
- * 真死（血量为 0）时清完字段它依旧为真；本 Mixin 也<b>不负责关闭真死画面</b>：真死的
+ * 判据边界（审查修 v1.4.9.10 措辞纠偏；v1.4.9.11 DEF-09 二次纠偏）：清字段只改 dead/deathTime/pose
+ * 三个状态位，<b>不改血量判据</b>——{@code isDeadOrDying()} 只由 {@code getHealth() <= 0}
+ * 决定，<b>不包含 dead 字段</b>（1.20.1 字节码核实：该方法仅取血量与 0 比较），真死（血量为 0）
+ * 时清完字段它依旧为真；本 Mixin 也<b>不负责关闭真死画面</b>：真死的
  * 画面收尾由服务端 RespawnPacket 经原版 {@code handleRespawn} 完成（重建实体并关屏）。
  * 此处只补「门禁拒发重生包 → 画面永开」这条假死路径的客户端收尾。
  * <p>

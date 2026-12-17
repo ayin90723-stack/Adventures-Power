@@ -124,7 +124,9 @@ public abstract class RejectHealthManipMixin {
     @Inject(method = "m_142687_", at = @At("HEAD"))
     private void cleanupOnRemoval(CallbackInfo ci) {
         LivingEntity self = (LivingEntity) (Object) this;
-        if (self instanceof Player) {
+        // 仅服务端清理：客户端从不登记 ATTR_OWNER（见 trackAttrOwner 服务端守卫），
+        // 客户端 remove 无需遍历静态表（也避免无谓的客户端开销）。
+        if (self instanceof Player && self.level() != null && !self.level().isClientSide()) {
             RejectHealthManipUtil.ATTR_OWNER.values().removeIf(v -> v == self);
         }
     }
@@ -134,12 +136,16 @@ public abstract class RejectHealthManipMixin {
     @Inject(method = "m_21051_", at = @At("RETURN"))
     private void trackAttrOwner(Attribute attribute, CallbackInfoReturnable<AttributeInstance> cir) {
         if (attribute != Attributes.MAX_HEALTH) return;
+        LivingEntity self = (LivingEntity) (Object) this;
+        // 仅服务端登记（审查修 HLT-05）：客户端 LocalPlayer 同样有 capability 与属性调用（tooltip/
+        // 属性同步/HUD），但 ATTR_OWNER 是静态强引用表，登记后退出世界/切换存档的旧 LocalPlayer
+        // 会连同 ClientLevel 一起滞留；该表只服务服务端 maxHealth 防线，客户端不写入。
+        if (!(self instanceof Player player)) return;
+        if (player.level() == null || player.level().isClientSide()) return;
         AttributeInstance instance = cir.getReturnValue();
         if (instance == null) return;
-        LivingEntity self = (LivingEntity) (Object) this;
         // 门禁前置：reject_manip 只对冒险者生效，非冒险者玩家与所有非玩家实体直接跳过，
         // 避免对绝大多数 getAttribute(MAX_HEALTH) 调用做无意义的 map 操作
-        if (!(self instanceof Player player)) return;
         var progress = com.ayin90723.adventure_power.util.ProgressCache.get(player);
         if (progress == null) return;
         if (!progress.isAdventurer() && !progress.isFullyUnlocked()) return;

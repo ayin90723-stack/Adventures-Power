@@ -1,6 +1,5 @@
 package com.ayin90723.adventure_power.util;
 
-import com.ayin90723.adventure_power.util.AbilityIds;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
@@ -48,31 +47,32 @@ public class DamageUtil {
 
     /**
      * 判断伤害源是否为本模组内部伤害类型（soul_strike / judgment / shadow_kill）。
+     * <p>
+     * 只认注册表中的伤害类型键：{@code typeHolder().unwrapKey()} 必须存在，且命名空间为
+     * {@code adventure_power}、path 为三个内部类型之一。{@code message_id} 只是可被任意数据包/
+     * 第三方 {@code Holder.direct} 伤害类型复用的显示字符串，不再作为判据（审查修 HLT-10：旧实现
+     * 在取不到注册键时回退 getMsgId 字符串比较，同名 message_id 可被伪造成内部源，进而跳过淬魂/
+     * 嗜血/影杀结算）。本模组三个内部源均由注册表 {@code Holder.Reference} 构造，必带注册键；
+     * 取不到键（内联 Holder 等）一律返回 false。
      *
      * @param source 待判断的伤害源
      * @return true 表示是模组内部伤害
      */
     public static boolean isInternalSource(DamageSource source) {
-        // 审查修 v1.4.9.10：优先按伤害类型的注册键判定（namespace=adventure_power 且 path 是
-        // 三个内部类型之一）——message_id 只是可被任意数据包/第三方 damage_type 复用的显示字符串，
-        // 旧写法会把别人的同名 message_id 误认成模组内部伤害（进而跳过淬魂/嗜血/影杀结算）
+        // 审查修 v1.4.9.10/v1.4.9.11：按注册键判定（namespace=adventure_power 且 path 是三个
+        // 内部类型之一）；取不到注册键（内联 Holder.direct）一律不算内部源，不回退 message_id
+        // 字符串（同名 message_id 可伪造）。
+        if (source == null) return false;
         Holder<DamageType> typeHolder = source.typeHolder();
-        if (typeHolder != null) {
-            ResourceKey<DamageType> typeKey = typeHolder.unwrapKey().orElse(null);
-            if (typeKey != null) {
-                ResourceLocation id = typeKey.location();
-                if (!"adventure_power".equals(id.getNamespace())) {
-                    return false;
-                }
-                String path = id.getPath();
-                return "soul_strike".equals(path) || "judgment".equals(path) || "shadow_kill".equals(path);
-            }
-        }
-        // 取不到注册键（内联 Holder 等）时回退 message_id 比较（兼容旧行为）；
-        // 比较的是 damage_type 的 message_id，与能力 ID 同名但语义不同——保持字面量
-        // （若改用 AbilityIds.SHADOW_KILL，重命名能力 ID 会静默破坏内部源识别）
-        String msgId = source.getMsgId();
-        return "soul_strike".equals(msgId) || "judgment".equals(msgId) || "shadow_kill".equals(msgId);
+        if (typeHolder == null) return false;
+        ResourceKey<DamageType> typeKey = typeHolder.unwrapKey().orElse(null);
+        if (typeKey == null) return false;
+        ResourceLocation id = typeKey.location();
+        if (!"adventure_power".equals(id.getNamespace())) return false;
+        // path 字面量与 data/adventure_power/damage_type/*.json 文件名一致（与能力 ID 同名但语义不同，
+        // 保持字面量，勿改为 AbilityIds——重命名能力 ID 会静默破坏内部源识别）
+        String path = id.getPath();
+        return "soul_strike".equals(path) || "judgment".equals(path) || "shadow_kill".equals(path);
     }
 
     /**

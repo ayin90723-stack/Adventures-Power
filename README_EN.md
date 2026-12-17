@@ -45,12 +45,12 @@
 
 ### The Adventure Curio: Witness of Your Journey
 
-On first login you automatically receive the **Adventure's Beginning**, worn in the Curios body slot. While equipped, your adventurer status activates. Track your milestone progress and unlocked abilities via the **P** panel (Progress tab) or the curio tooltip.
+On first login you automatically receive the **Adventure's Beginning** directly in your inventory (or dropped at your feet if the inventory is full); it can be equipped in the Curios body slot. Holding the curio anywhere in your inventory, armor, off-hand, or Curios slots marks you as an adventurer automatically. Track your milestone progress and unlocked abilities via the **P** panel (Progress tab) or the curio tooltip.
 
 ```
 First login
   ↓
-Receive "Adventure's Beginning" → Adventurer status activates when equipped
+Receive "Adventure's Beginning" → Adventurer status activates while held in inventory (can be equipped in the Curios body slot)
   ↓
 Complete 10 milestones (any order, view progress in the P panel)
   ↓
@@ -153,7 +153,7 @@ All keys can be rebind in vanilla Controls settings.
 
 1. Install Minecraft Forge 1.20.1
 2. Download and install [Curios API](https://www.curseforge.com/minecraft/mc-mods/curios) (5.14.1+)
-3. Put `adventure_power-1.4.9.10.jar` into the `mods` folder
+3. Put `adventure_power-1.4.9.11.jar` into the `mods` folder
 4. Launch the game; you will receive the "Adventure's Beginning" after entering a world
 
 ## Building from Source
@@ -162,13 +162,20 @@ All keys can be rebind in vanilla Controls settings.
 git clone https://github.com/ayin90723-stack/Adventures-Power.git
 cd Adventures-Power
 ./gradlew build -x test
-# Artifact: build/libs/adventure_power-1.4.9.10.jar
+# Artifact: build/libs/adventure_power-1.4.9.11.jar
 ```
 
 **Requirements**: JDK 17, Curios API (resolved automatically via CurseMaven, see `build.gradle`).
 
-<!-- 审查修 v1.4.9.10：document the local proxy prerequisite -->
-**Proxy note**: `gradle.properties` points the build proxy at the local Clash Verge instance (`127.0.0.1:7897`); on another machine, remove those four lines or pass `-Dhttp.proxyHost=...` instead.
+**Proxy note**: the repository ships with **no proxy configured**, so machines without a proxy can build directly with the command above. If you need a proxy for Maven/CurseMaven, pass JVM system properties explicitly (do not hard-code your local proxy in this repository's `gradle.properties`):
+
+```bash
+./gradlew build -x test \
+  -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 \
+  -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897
+```
+
+You can also set the `GRADLE_OPTS` environment variable (PowerShell: `$env:GRADLE_OPTS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897"`), or put `systemProp.http.proxyHost` / `systemProp.http.proxyPort` and the matching `https` keys in your user-level `~/.gradle/gradle.properties`. Replace the example host and port with your actual proxy.
 
 ## Configuration
 
@@ -210,8 +217,7 @@ This project is open source under the **MIT License** — see [LICENSE](LICENSE)
 >
 > — Adventure's End
 
-<!-- 审查修 v1.4.9.10：sync all three version references with mod_version=1.4.9.10 -->
 **Author**: [ayin90723-stack](https://github.com/ayin90723-stack)  
-**Version**: v1.4.9.10  
+**Version**: v1.4.9.11
 **Game Version**: Minecraft 1.20.1  
 **License**: MIT

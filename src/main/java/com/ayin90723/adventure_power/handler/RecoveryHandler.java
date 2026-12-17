@@ -24,7 +24,9 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -45,6 +47,11 @@ public class RecoveryHandler {
     /** 玩家最后受伤时间 */
     private static final Map<UUID, Long> lastHurtTimestamps = new HashMap<>();
 
+    /** 审查修 v1.4.9.11（HND-08）：曾观测到休养生息不可用（能力关闭/门禁失效）的玩家。
+     *  再次启用时以当前时刻重新初始化计时，防停用前的旧受伤时间在重开后立即满足脱战阈值。
+     *  服务端主线程单线程访问。 */
+    private static final Set<UUID> recoveryInactiveSeen = new HashSet<>();
+
     // ==================== 休养生息 — 脱战再生 ====================
 
     /**
@@ -57,11 +64,25 @@ public class RecoveryHandler {
         if (player.level().isClientSide()) return;
 
         AdventureProgressCapability.getAdventureProgress(player).ifPresent(progress -> {
-            if (!AbilityGate.isActive(progress, AbilityIds.RAPID_RECOVERY)) return;
+            UUID id = player.getUUID();
+            if (!AbilityGate.isActive(progress, AbilityIds.RAPID_RECOVERY)) {
+                // 审查修 v1.4.9.11（HND-08）：能力关闭/门禁失效期间受伤——作废旧计时并记下
+                // 停用事实；重开时重置基准，避免关闭期间受伤后重开立即回血
+                markRecoveryInactive(id);
+                return;
+            }
+            recoveryInactiveSeen.remove(id);
             // 全局 tick：lastHurtTimestamps 是静态 Map（不随 Capability shiftTimers 平移），
             // 用维度 gameTime 在进入时间轴更小的维度时恒判"刚受伤"，脱战判定失效
-            lastHurtTimestamps.put(player.getUUID(), serverTick(player));
+            lastHurtTimestamps.put(id, serverTick(player));
         });
+    }
+
+    /** 能力不可用（关闭/门禁失效）：清静态计时并记录停用事实（服务端主线程）。 */
+    private static void markRecoveryInactive(UUID id) {
+        recoveryInactiveSeen.add(id);
+        lastRecoveryCheck.remove(id);
+        lastHurtTimestamps.remove(id);
     }
 
     /** 服务器全局 tick（静态计时基准；无 server 引用时退回维度 gameTime） */
@@ -85,6 +106,14 @@ public class RecoveryHandler {
         // 详见 HealthUtil#isHealBlockedByDeath 的完整事故链说明。
         if (HealthUtil.isHealBlockedByDeath(player)) return;
 
+        UUID id = player.getUUID();
+        // 审查修 v1.4.9.11（HND-08）：能力关闭/门禁失效时清掉静态计时并记停用；重开后以
+        // 当前时刻重新初始化，避免关闭期间受伤、重开后凭停用前的旧受伤时间立即回血
+        if (!AbilityGate.isActive(progress, AbilityIds.RAPID_RECOVERY)) {
+            markRecoveryInactive(id);
+            return;
+        }
+
         // ---- 休养生息 ----
         if (progress.isAbilityEnabled(AbilityIds.RAPID_RECOVERY)) {
             // 全局 tick 防跨维度冻结：lastRecoveryCheck/lastHurtTimestamps 是静态 Map，
@@ -92,17 +121,25 @@ public class RecoveryHandler {
             // 主世界→下界/末地后 current-last 恒负，脱战再生永不执行）
             long currentTime = serverTick(player);
 
-            // 初始化上次受伤时间（防止启用/登录时误判为"已脱战"而立即回血）
-            lastHurtTimestamps.putIfAbsent(player.getUUID(), currentTime);
+            if (recoveryInactiveSeen.remove(id)) {
+                // 审查修 v1.4.9.11（HND-08）：从停用状态恢复——检查/受伤基准都重置为当前时刻
+                // （等价于全新启用），本轮不检查不立即回血
+                lastHurtTimestamps.put(id, currentTime);
+                lastRecoveryCheck.put(id, currentTime);
+                return;
+            }
 
-            long lastCheck = lastRecoveryCheck.getOrDefault(player.getUUID(), -1L);
+            // 初始化上次受伤时间（防止启用/登录时误判为"已脱战"而立即回血）
+            lastHurtTimestamps.putIfAbsent(id, currentTime);
+
+            long lastCheck = lastRecoveryCheck.getOrDefault(id, -1L);
             if (lastCheck == -1L) {
-                lastRecoveryCheck.put(player.getUUID(), currentTime);
+                lastRecoveryCheck.put(id, currentTime);
             } else if (currentTime - lastCheck >= ModConfig.RAPID_RECOVERY_CHECK_INTERVAL.get()) {
-                lastRecoveryCheck.put(player.getUUID(), currentTime);
+                lastRecoveryCheck.put(id, currentTime);
 
                 int delayTicks = ModConfig.RAPID_RECOVERY_DELAY_TICKS.get();
-                long lastHurt = lastHurtTimestamps.getOrDefault(player.getUUID(), 0L);
+                long lastHurt = lastHurtTimestamps.getOrDefault(id, 0L);
                 long timeSinceHurt = currentTime - lastHurt;
 
                 // 脱战超过延迟阈值 → 直写血量 + 恢复饱食度（避免药水效果被拦截）
@@ -141,6 +178,7 @@ public class RecoveryHandler {
         UUID id = event.getEntity().getUUID();
         lastRecoveryCheck.remove(id);
         lastHurtTimestamps.remove(id);
+        recoveryInactiveSeen.remove(id);
     }
 
     // ==================== 嗜血 — 击杀回馈 ====================
@@ -221,10 +259,12 @@ public class RecoveryHandler {
         // 占位——LOW 优先级的本监听器同事件同 (attacker,target) 再占位必然失败，
         // 攻击吸血永不执行（v1.3.5 引入的失效 bug）。独立前缀 key 只防穿透三连双重
         // post 下嗜血自身同 tick 双吸血，与攻击方能力组不再互斥。
+        // 审查修 v1.4.9.11（DIF-07）：key 追加 DamageSource 身份（与 CombatAbilityHandler
+        // 三参键同款）——同 tick 第二发不同 source 的真实命中照常吸血，不再被二元键吞掉。
         // v1.4.9.5：占位移到下放 progress 门禁后（非冒险者不再写共享集合——与
         // CombatAbilityHandler:153 的微优化口径一致）
         AbilityGate.getActiveProgress(attacker, AbilityIds.LIFESTEAL).ifPresentOrElse(progress -> {
-            if (!CombatAbilityHandler.tryMarkLifestealTick(attacker, target)) return;
+            if (!CombatAbilityHandler.tryMarkLifestealTick(attacker, target, event.getSource())) return;
             Ability ability = AbilityRegistry.get(AbilityIds.LIFESTEAL);
             if (ability == null) return;
 

@@ -19,42 +19,57 @@ import net.minecraftforge.fml.common.Mod;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.Map;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * GateOracle 阶段四+五（docs/gate-oracle-proposal.md §6/§6.1/§6.2）：
- * KillPlan 生成与 GateOpen 执行——数值探针全败（engine-exhausted）后改用
- * isAlive/isDeadOrDying 语义翻转定位并打开存活许可，让目标走正规 die
- * （战利品/BossBar/簿记对方自清），失败退影杀善后段（开门优先、抹除兜底，零退化）。
+ * GateOracle 阶段四+五（docs/gate-oracle-proposal.md §6/§6.1/§6.2；当前实现口径见下，
+ * 设计文档由 infra 同步）：数值探针全败（engine-exhausted）后改用 liveness 语义定位并
+ * 打开存活许可，让目标走正规死亡链（战利品/BossBar/簿记对方自清），失败退影杀善后段
+ * （开门优先、抹除兜底，零退化）。
  * <p>
- * <b>击杀写升级梯（§6.1 终裁）</b>：每个 Boss 类首次开门走完整梯，命中的介质+模式缓存进
- * {@code GatePlan.resolved}（同模式直用、验证照常、失败作废重走梯）：
+ * <b>当前实际梯级</b>（每个 Boss 类首杀走梯；只有通过硬证据验证的路线才写入
+ * {@code GatePlan.resolved} 缓存，回放仍验证照常、失败作废重走梯）：
  * <ol>
- *   <li><b>KILL_TOOL</b>：反射调用目标自己的静态击杀工具（含常量实参回放）→ 目标自清
- *       （含其注册表/复活列表）→ 真死。验证 = 双条件（isAlive 翻死 且 [LivingDeathEvent
- *       观测 或 deathTime&gt;0 或 removed]——despawn 型只移除不发事件，被排除不采用）。
- *       <b>无探针需求</b>（验证就是死亡本身），前置 = 签名闸硬性：唯一实体作用域参数
- *       （Entity/LivingEntity；多实体参=位歧义弃用，零实体参=副作用面无界排除）+
- *       非实体参可推导（UUID/常量回放，取不到弃用）。</li>
- *   <li><b>PERMIT/PROGRESS 静默写 + 有界等待</b>：可逆探针（DataItem.value 字段直写/Field.set
- *       静默翻转 → liveness 翻转验证 → 无条件还原）通过的候选落静默击杀写，挂
- *       {@link PendingVerifyRegistry}（统一 pending 表）等待 {@code gate_oracle_wait_ticks}；
- *       等待期间目标死亡（含覆写 isAlive 翻死）= 开门成功，正规死亡链自清。</li>
- *   <li><b>响写</b>：超时改 {@code data.set()} 走完整回调链（回调型 Boss 的死亡逻辑挂在
- *       onSyncedDataUpdated/setter 通知——写入必须"响"）；仅 DataItem 槽候选适用。</li>
- *   <li><b>同栈 die()</b>：再超时直接调 {@code target.die(source)}（主动型：die 覆写检查
- *       旗标）；同栈确认死亡。</li>
- *   <li>全败 → {@code finalizeFallback}（影杀善后段补跑）。</li>
+ *   <li><b>resolved 快路径</b>：仅 KILL_TOOL / DEATH_KEY / INLINE_DIE 三种已证明路线会固化；
+ *       EXEC_COMBO 候选与 deathSequence 触发成功都不再写入 resolved。</li>
+ *   <li><b>DEATH_KEY</b>（v1.4.9 钥匙层，默认开）：静态识别 codec，写钥匙 + 读回验证 +
+ *       pending 窗口等 Boss 自身死亡序列；窗口末硬证据（isRemoved||deathTime&gt;0）成立才
+ *       成功，否则回滚钥匙并落 {@code runLadderTail}。纯 liveness-codec 类无普通候选
+ *       也能进入本层（适用性判断把钥匙可用性纳入入口条件）。</li>
+ *   <li><b>runLadderTail</b>（钥匙失败/超时回滚后重入）：
+ *     <ol type="a">
+ *       <li><b>KILL_TOOL</b>：反射调用目标自己的静态击杀工具。签名闸要求恰一个 Entity 参、
+ *           UUID 参取 target，其余实参按调用点操作数栈逐参数精确回放（任一位不确定即弃用）；
+ *           名字含 despawn/remove 的移除型候选降级不调用。成功门槛 = 死亡事件已发且
+ *           死亡流程状态落地（dead 字段/移除）或 deathTime&gt;0——纯 isRemoved 不认。</li>
+ *       <li><b>deathSequence 触发</b>：写 TRUE 挂 pending 等对面自己的 tick 启动演出（不调 die）。
+ *           窗口末仅认 isRemoved||deathTime&gt;0 硬证据；无证据（含仅名义 !isAlive）按
+ *           onFail 语义还原候选、置 skipDeathSequence、异常安全地落 {@code runLadderTail}。</li>
+ *       <li><b>裸 die() 基线</b>：不写任何候选直接 {@code target.die(source)}——同步硬证据
+ *           成立即成功（记 INLINE_DIE）；事件已发但硬证据未出挂 pending 等窗口；基线失败
+ *           才逐个试探 EXEC_COMBO 候选。</li>
+ *       <li><b>EXEC_COMBO 因果验证</b>：一次只写一个死亡门候选（仅 isAlive/isDeadOrDying/die
+ *           覆写及其 this 委托读到的字段/槽），写后读回确认生效且值确有变化，再调 die；
+ *           基线已失败的前提下，该候选使 die 出现硬证据（同步或异步窗口）才保留该候选；
+ *           否则还原继续下一候选。成功后不缓存 EXEC_COMBO 候选（显著降低 per-class 固化面）。</li>
+ *       <li><b>同栈 die 兜底</b>：候选全败后 {@code target.die(source)} 再确认一次，成功记
+ *           INLINE_DIE；仍失败补跑 {@code finalizeFallback}。</li>
+ *     </ol>
+ *   </li>
  * </ol>
- * <b>探针静默纪律（§6.2）</b>：语义探针一律静默介质（DataItem.value 字段直写——
- * {@code data.get()} 照常读到新值、回调零触发），与击杀写介质配对由升级梯裁决；
- * 探针不提供分类信号。主线程同栈完成写-验证-还原，无观察窗口（守护线程型环境级对手边界外）。
+ * 旧的静默写/响写/可逆探针轮询梯（POLL_SILENT/LOUD_SET/probeReversible/flipAndObserve）
+ * 自 EXEC_COMBO 取代后无入口，v1.4.9.11 已删除；勿按历史文档理解本类梯级。
+ * <p>
+ * <b>硬证据口径</b>：{@code confirmDead} 只认容器/流程硬证据（isRemoved || deathTime&gt;0）；
+ * {@code LivingDeathEvent} 仅当 tick 观测记录（DEATH_SEEN），在 KILL_TOOL 成功判据中与
+ * dead 字段/移除状态合用（单独 isRemoved 不足以通过）。
  * <p>
  * 接入点：影杀 saturationKill 归零段 {@code BloodWriteEngine.execute(target, 0)} 返回
- * exhausted 时（处决语义；淬魂磨血不触发——伤害语义与开门语义冲突）。
+ * exhausted 或目标仍未移除时；禁疗 FORCE_KILL 终局复验。淬魂磨血不触发——伤害语义与
+ * 开门语义冲突。
  */
 @Mod.EventBusSubscriber(modid = AdventurePower.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class GateOracle {
@@ -79,7 +94,9 @@ public final class GateOracle {
 
     @SubscribeEvent
     public static void onLivingDeath(LivingDeathEvent event) {
-        if (!event.getEntity().level().isClientSide()) {
+        // 二次审验 AUDx-01：仅记录未被取消的死亡事件——被取消的事件不代表死亡流程已启动，
+        // 若计入 DEATH_SEEN 会让基线/候选 die 误挂等待窗口并在失败续跑时重复调用 die。
+        if (!event.getEntity().level().isClientSide() && !event.isCanceled()) {
             DEATH_SEEN.add(event.getEntity().getUUID());
             // 审查修 P1：清 OPENING 必须带容器/字段硬证据——die() 在方法体**第一条指令**就
             // post LivingDeathEvent（字节码实证：ForgeHooks.onLivingDeath 在偏移 0，dead=true
@@ -142,8 +159,26 @@ public final class GateOracle {
             // 给 DERIVED_BLOOD/PROGRESS 真血候选铺路（影杀处决语境清盾语义天然合理）
             com.ayin90723.adventure_power.util.probe.MultiStoreWriter.clearShieldComponents(target);
             GateAnalyzer.GatePlan plan = GateAnalyzer.analyze(target);
-            if (plan.isEmpty()) {
-                DebugLog.probe("[GateOracle] {} 无模组层 liveness 覆写，不适用", target.getClass().getSimpleName());
+            // 审查修 F-26/GATE-06：适用性不能只看普通候选/killTool——纯 liveness-codec 类
+            // 的候选字段是引用类型（codec 字段不入 candidates），必须把死亡钥匙可用性纳入入口
+            // 条件，否则 plan.isEmpty() 会在 DEATH_KEY 尝试前把该类挡回 NOT_APPLICABLE。
+            GateAnalyzer.DeathKeyRecord deathKey = ModConfig.GATE_ORACLE_DEATH_KEY_ENABLED.get()
+                ? GateAnalyzer.analyzeDeathGate(target.getClass()) : null;
+            boolean hasKillRoute = false;
+            for (GateAnalyzer.KillToolCandidate kt : plan.killTools) {
+                if (!kt.removalLike) {
+                    hasKillRoute = true;
+                    break;
+                }
+            }
+            boolean hasRoute = !plan.execCandidates.isEmpty() || hasKillRoute || deathKey != null;
+            if (!hasRoute) {
+                if (plan.overrides.isEmpty()) {
+                    DebugLog.probe("[GateOracle] {} 无模组层 liveness 覆写，不适用", target.getClass().getSimpleName());
+                } else {
+                    DebugLog.probe("[GateOracle] {} 无可尝试的死亡门候选/击杀工具/死亡钥匙（仅非死亡门覆写或仅有 despawn/remove 降级工具），不适用",
+                        target.getClass().getSimpleName());
+                }
                 OPENING.remove(target.getUUID());
                 return OpenResult.NOT_APPLICABLE;
             }
@@ -179,15 +214,15 @@ public final class GateOracle {
         final DamageSource source;
         final GateAnalyzer.GatePlan plan;
         final Runnable finalizeFallback;
-        /** 当前走梯候选（探针通过后激活）。 */
-        GateAnalyzer.StateCandidate active;
-        /** 探针裁决出的"死态写入值"（PERMIT 的死向布尔 / PROGRESS 的过阈值值）。 */
-        Object probeDeadValue;
         /** 审查修 P2：deathSequence 触发模式失败过一次后置位——runLadderTail 复入时跳过
          *  deathSequence 循环，避免"onFail → 复入 → 同候选再触发 → 再失败"的往返，同时
          *  兑现本节注释与方案 §6.1 承诺的"窗口末未启动演出 → 退回 EXEC_COMBO 常规梯"。
          *  per-attempt 生命周期（GateAttempt 每次 tryOpen 新建），不跨击杀残留。 */
         boolean skipDeathSequence;
+        /** 本次开门已尝试过的 KILL_TOOL（owner#name+desc）：工具调用不可撤销，deathSequence/
+         *  钥匙失败重入 runLadderTail 或 resolved 快路径回放时不得重复调用同一工具
+         *  （v1.4.9.11 二次审验 AUDx-04）。per-attempt 生命周期。 */
+        final Set<String> killToolsTried = new HashSet<>();
         /** 本次开门的调用方归属（审查修：tryOpen 入口取一次 ThreadLocal 快照——pending 回调
          *  在 tryOpen 返回后才执行，那时上下文已还原，必须靠这里存的值恢复，否则窗口内
          *  onVerify/onDead/onFail 的全部诊断日志静默。调用方未包裹上下文时为 null → 与既有一致静默）。 */
@@ -252,50 +287,190 @@ public final class GateOracle {
         }
 
         /**
-         * 剩余梯（v1.4.9 提取为可重入——钥匙超时回滚后重入）：KILL_TOOL → deathSequence
-         * 触发 → EXEC_COMBO → 同栈 die 兜底。各段原语义不变，仅从 run() 平移。
+         * 剩余梯（可重入——钥匙失败/超时回滚、deathSequence 窗口失败后重入）：
+         * KILL_TOOL → deathSequence 触发 → 因果验证组合梯（裸 die 基线 → 单候选试探）→
+         * 同栈 die 兜底。
          */
         private OpenResult runLadderTail() {
-            // 梯级0：KILL_TOOL（§6 顺序纪律限定——无探针需求，验证=死亡事件本身）
+            // 梯级0：KILL_TOOL（不可撤销的静态工具调用——签名闸 + 逐参数常量 + 死亡硬证据）
             if (ModConfig.GATE_ORACLE_KILL_TOOL_ENABLED.get()) {
                 for (GateAnalyzer.KillToolCandidate kt : plan.killTools) {
-                    if (invokeKillTool(kt) && confirmDead()) {
+                    if (kt.removalLike) {
+                        DebugLog.probe("[GateOracle] KILL_TOOL 降级跳过 {}（despawn/remove 型只移除不保证正规死亡）", kt);
+                        continue;
+                    }
+                    if (!killToolsTried.add(killToolKey(kt))) {
+                        DebugLog.probe("[GateOracle] KILL_TOOL 已尝试过，重入跳过 {}", kt);
+                        continue;
+                    }
+                    UUID uuid = target.getUUID();
+                    DEATH_SEEN.clear();
+                    boolean invoked = invokeKillTool(kt);
+                    if (invoked && killToolConfirmed(uuid)) {
                         plan.resolved = new ResolvedPlan("KILL_TOOL", kt);
                         DebugLog.probe("[GateOracle] KILL_TOOL 命中 {} → 正规死亡链自清", kt);
                         return OpenResult.SYNC_DEAD;
                     }
+                    if (invoked) {
+                        DebugLog.probe("[GateOracle] KILL_TOOL 已调用但无正规死亡硬证据（无死亡事件/死亡流程未启动），不采用 {}", kt);
+                    }
                 }
             }
-            // 梯级1：EXEC_COMBO 组合验证（七轮——处决语境对症 die 覆写型）：对每候选
-            // "写死态 + 同栈 die() + confirmDead"。六轮实测翻转型探针在处决语境天然全败——
-            // 影杀 execute 已写真血 0，isAlive 覆写返回 false（名义已死），探针"翻活翻死"
-            // 判定恒失败；而真正的门是 die 覆写内部检查的旗标（写对旗标 + 调 die = 正规
-            // 死亡链启动）。验证失败还原候选（不残留乱写），成功保留死态不还原（门已开）
-            // 十六轮：deathSequence 类候选优先走"触发模式"（写 true + 等对面自己的 tick 启动
-            // 死亡序列演出，不调 die）——removalAuthorized 等快进通道实测被 Integrity 恢复
-            // （移除成功 0.5s 后 restored：对面管理系统的注销钩子挂在死亡序列流程里，快进
-            // 死亡它看不到）；19:46 成功案例实锤完整演出走完会打"所有使徒已消失"注销遭遇
+            // 梯级1：deathSequence 触发模式（写 true + 等对面自己的 tick 启动死亡序列演出，不调 die）——
+            // removalAuthorized 等快进通道实测被 Integrity 恢复（移除成功 0.5s 后 restored：对面管理系统
+            // 的注销钩子挂在死亡序列流程里，快进死亡它看不到）；只对死亡门候选（isAlive/isDeadOrDying/die
+            // 覆写来源）尝试，不再扫描 hurt/kill/remove 覆写里的同名普通数据字段。
             if (!skipDeathSequence) {
-                for (GateAnalyzer.StateCandidate sc : plan.candidates) {
+                for (GateAnalyzer.StateCandidate sc : plan.execCandidates) {
                     if (isDeathSequenceGate(sc) && triggerDeathSequence(sc)) {
                         return OpenResult.PENDING; // 演出期间等待，pending 裁决终态
                     }
                 }
             }
-            for (GateAnalyzer.StateCandidate sc : plan.candidates) {
-                ComboOutcome co = execComboVerify(sc);
-                if (co != ComboOutcome.FAIL) {
-                    plan.resolved = new ResolvedPlan("EXEC_COMBO", sc);
-                    DebugLog.probe("[GateOracle] EXEC_COMBO 开门成功（候选={} → 正规死亡链自清）", sc);
-                    // 审查修 P2#1：同步硬证据=SYNC_DEAD、异步窗口挂起=PENDING——原实现两者
-                    // 都按同步成功返回，复活型对手（confirmDead 后仍被拉回，死亡事件已发过）
-                    // 的 OPENING 靠 LivingDeathEvent 兜底失效时永久残留 → 之后 tryOpen 恒
-                    // PENDING 影杀善后永不执行；且 schedulePostKillSync 被跳过致客户端模型残留
-                    return co == ComboOutcome.SYNC ? OpenResult.SYNC_DEAD : OpenResult.PENDING;
+            // 梯级2：因果验证组合梯——先裸 die() 基线，基线失败才逐个写单个死亡门候选试探。
+            // （旧实现对所有候选无条件"写死态→die"且成功后保留+固化 per-class resolved——
+            // 无关字段被持久改写并被同类目标反复重放；审查修 F-07/GATE-02）
+            return runCausalCombo(0, true);
+        }
+
+        /**
+         * 因果验证组合梯：
+         * <ol>
+         *   <li>tryBaseline=true 时先不写任何候选直接 die()（基线）：同步硬证据成立 → SYNC_DEAD
+         *       并记 INLINE_DIE；die 事件已发但硬证据未出 → 挂窗口等异步确认，失败后从 index 起
+         *       继续候选；die 未产生硬证据/事件 → 直接进入候选循环。</li>
+         *   <li>候选循环：每次只写一个候选（execComboVerify），同步成功返回 SYNC_DEAD、
+         *       事件已发挂窗口返回 PENDING；失败由 execComboVerify 还原候选后继续下一个。</li>
+         *   <li>全部失败 → finishWithInlineDie（同栈 die 再确认 + 失败补跑 finalizeFallback）。</li>
+         * </ol>
+         * 所有 pending 失败后的续跑都通过 {@link #resumeTail} 包裹：除非新挂了 pending 任务
+         * （返回 PENDING），否则清除 OPENING；异常同样清 OPENING，防永久 PENDING 死锁。
+         */
+        private OpenResult runCausalCombo(int startIndex, boolean tryBaseline) {
+            if (confirmDeadSafe()) {
+                // 进入组合梯/某候选失败后已存在死亡硬证据（延迟生效等）：不再写任何候选或调 die
+                plan.resolved = null;
+                DebugLog.probe("[GateOracle] 死亡硬证据已成立（无需候选写入），终结开门尝试");
+                return OpenResult.SYNC_DEAD;
+            }
+            if (tryBaseline) {
+                OpenResult base = tryBaselineDie(startIndex);
+                if (base != null) return base;
+            }
+            java.util.List<GateAnalyzer.StateCandidate> candidates = plan.execCandidates;
+            for (int i = Math.max(0, startIndex); i < candidates.size(); i++) {
+                if (confirmDeadSafe()) {
+                    plan.resolved = null;
+                    DebugLog.probe("[GateOracle] 候选试探前死亡硬证据已成立（延迟生效），不再写入后续候选");
+                    return OpenResult.SYNC_DEAD;
+                }
+                GateAnalyzer.StateCandidate sc = candidates.get(i);
+                ComboOutcome co = execComboVerify(sc, i);
+                if (co == ComboOutcome.SYNC) {
+                    DebugLog.probe("[GateOracle] EXEC_COMBO 因果验证成功（基线 die 失败→仅候选 {} 写后 die 成功；不固化 resolved）", sc);
+                    return OpenResult.SYNC_DEAD;
+                }
+                if (co == ComboOutcome.ASYNC) {
+                    return OpenResult.PENDING; // 候选保留至 pending 窗口裁决，由回调续跑/收尾
                 }
             }
-            DebugLog.probe("[GateOracle] 全部候选组合验证失败（写死态+die 均未启动正规死亡），补纯 die() 终结尝试");
+            DebugLog.probe("[GateOracle] 基线 die 与全部死亡门候选均未启动正规死亡，补纯 die() 终结尝试");
             return finishWithInlineDie();
+        }
+
+        /**
+         * 不写任何候选的裸 die() 基线。返回 null = 基线失败（调用方继续候选循环）；
+         * 返回 SYNC_DEAD = 同步硬证据成功（固化 INLINE_DIE：下一同类直接裸 die 即可）；
+         * 返回 PENDING = die 事件已发但硬证据未出，已挂窗口等待（失败后从 nextIndex 续跑候选）。
+         */
+        private OpenResult tryBaselineDie(int nextIndex) {
+            DEATH_SEEN.clear();
+            if (isDeadField(target)) {
+                // 二次审验 AUDx-01：LivingEntity.die 先 post LivingDeathEvent 再检查 dead 字段，
+                // 已 dead=true 的目标再次 die 会重复广播事件（击杀回馈可双结算）；跳过调用。
+                DebugLog.probe("[GateOracle] 基线 die() 跳过：dead 字段已为 true（避免重复派发 LivingDeathEvent）");
+            } else {
+                try {
+                    target.die(source);
+                } catch (Exception e) {
+                    DebugLog.probe("[GateOracle] 基线 die() 异常（按失败继续候选试探）: {}", e.toString());
+                }
+            }
+            boolean diePosted = DEATH_SEEN.contains(target.getUUID());
+            if (confirmDeadSafe()) {
+                plan.resolved = new ResolvedPlan("INLINE_DIE", null);
+                DebugLog.probe("[GateOracle] 基线 die() 同步确认正规死亡（不写任何候选）");
+                return OpenResult.SYNC_DEAD;
+            }
+            if (diePosted) {
+                DebugLog.probe("[GateOracle] 基线 die() 已发事件但硬证据未出，挂窗口等异步确认（不写任何候选）");
+                scheduleBaselineConfirm(nextIndex);
+                return OpenResult.PENDING;
+            }
+            return null;
+        }
+
+        /** 基线裸 die 的异步确认窗口：硬证据成立 → 成功（不写候选、不固化异步结果）；否则续跑候选。 */
+        private void scheduleBaselineConfirm(int nextIndex) {
+            registerPending(ModConfig.GATE_ORACLE_WAIT_TICKS.get(),
+                new PendingVerifyRegistry.PendingTask() {
+                    @Override
+                    public boolean onVerify(LivingEntity t) {
+                        if (confirmDead()) {
+                            OPENING.remove(t.getUUID());
+                            plan.resolved = null;
+                            DebugLog.probe("[GateOracle] 基线 die() 异步确认成功（死亡硬证据成立，未写任何候选）");
+                            return true;
+                        }
+                        return false; // → onFail
+                    }
+
+                    @Override
+                    public void onDead(LivingEntity t) {
+                        boolean hard = false;
+                        try {
+                            hard = t.isRemoved() || deathTimeOf(t) > 0;
+                        } catch (Throwable ex) {
+                            DebugLog.probe("[GateOracle] 基线 die 异步 onDead 硬证据读取异常: {}", ex.toString());
+                        }
+                        if (hard) {
+                            OPENING.remove(t.getUUID());
+                            plan.resolved = null;
+                            DebugLog.probe("[GateOracle] 基线 die() 异步确认成功（onDead 硬证据成立）");
+                            return;
+                        }
+                        onFail(t);
+                    }
+
+                    @Override
+                    public void onCancel() {
+                        OPENING.remove(target.getUUID());
+                    }
+
+                    @Override
+                    public void onFail(LivingEntity t) {
+                        DebugLog.probe("[GateOracle] 基线 die() 异步窗口无硬证据，继续死亡门候选试探");
+                        plan.resolved = null;
+                        resumeTail(() -> runCausalCombo(nextIndex, false), t);
+                    }
+                });
+        }
+
+        /**
+         * pending 失败后续跑梯的统一异常安全包裹：回调返回 OpenResult.PENDING 表示已挂上
+         * 新 pending（交由该任务收尾，保留 OPENING）；其余结果或任何 Throwable 都清 OPENING，
+         * 防永久 PENDING 死锁（与 DEATH_KEY onFail 的 try/catch(Throwable) 同口径）。
+         */
+        private void resumeTail(java.util.function.Supplier<OpenResult> body, LivingEntity t) {
+            try {
+                OpenResult rr = body.get();
+                if (rr != OpenResult.PENDING) {
+                    OPENING.remove(t.getUUID());
+                }
+            } catch (Throwable ex) {
+                OPENING.remove(t.getUUID());
+                DebugLog.probe("[GateOracle] 续跑梯异常（已清 OPENING）: {}", ex.toString());
+            }
         }
 
         /** deathSequence 类候选判定（名字含 deathsequence/deathsequenceActive 词根的 PERMIT）。 */
@@ -395,7 +570,7 @@ public final class GateOracle {
                         // 再战走 resolved 假循环=不可击杀（设计"confirmDead 硬证据验证
                         // 不变"被破坏）。硬证据不满足时视同 onFail（回滚钥匙+落完整原梯）。
                         // onDead 的死亡事实（isRemoved/deathTime>0）在窗口内出现——成功收尾
-                        if (t.isRemoved() || deathTimeOf(t) > 0) {
+                        if (hardDeadEvidence(t)) {
                             OPENING.remove(t.getUUID());
                             plan.resolved = new ResolvedPlan("DEATH_KEY", key);
                         } else {
@@ -460,8 +635,15 @@ public final class GateOracle {
         /**
          * 死亡序列触发模式（十六轮）：写候选为 true（激活对面自己的死亡序列）+ 挂 pending
          * 等待演出启动（deathTime&gt;0 / removed）——**不调 die**（die 覆写对已激活序列可能
-         * 忽略重复调用）。成功 = 对面完整演出死亡（管理系统注销遭遇，Integrity 不恢复）；
-         * 窗口末未启动 → 退回 EXEC_COMBO 常规梯。
+         * 忽略重复调用）。成功 = 对面完整演出死亡（管理系统注销遭遇，Integrity 不恢复）
+         * 且存在死亡硬证据（isRemoved || deathTime&gt;0）；窗口末未启动/仅名义 !isAlive
+         * 而无硬证据 → 还原候选、置 skipDeathSequence、异常安全地落 runLadderTail。
+         * <p>
+         * 审查修 F-06/GATE-01：PendingVerifyRegistry 到点先判 isRemoved()||!isAlive() 走
+         * onDead——对本模式写 TRUE 即翻死 isAlive 的目标，到期必走 onDead。原 onDead 只清
+         * OPENING：不还原、不落梯、不兜底，Boss 自身 tick 未启动演出时目标永远停在
+         * deathTime==0/未移除/名义已死，影杀入口 !isAlive() 早退后再也不可达。现 onDead
+         * 与 onVerify 同口径只认硬证据，无证据转 onFail 语义。
          */
         private boolean triggerDeathSequence(GateAnalyzer.StateCandidate sc) {
             // 审查修 P2（复查补，写后必还原）：orig 提到 try 外，使 catch 路径也能还原——
@@ -473,6 +655,12 @@ public final class GateOracle {
                 if (!(orig instanceof Boolean b) || b) return false; // 非 false 布尔（已激活/非布尔）→ 不适用
                 restoreTo = orig;
                 writeCandidateValue(sc, Boolean.TRUE);
+                if (!java.util.Objects.equals(snapshotCandidate(sc), Boolean.TRUE)) {
+                    // 写未生效（介质不可写/被拒）→ 还原并跳过，不白等窗口
+                    writeCandidateValue(sc, orig);
+                    DebugLog.probe("[GateOracle] 死亡序列触发写未生效，跳过候选: {}", sc);
+                    return false;
+                }
                 DebugLog.probe("[GateOracle] 死亡序列触发模式：激活 {} → 等待对面演出启动", sc);
                 registerPending(ModConfig.GATE_ORACLE_WAIT_TICKS.get(),
                     new PendingVerifyRegistry.PendingTask() {
@@ -480,8 +668,8 @@ public final class GateOracle {
                         public boolean onVerify(LivingEntity t) {
                             if (confirmDead()) {
                                 OPENING.remove(t.getUUID());  // 审查修 P1#1：异步成功终结开门尝试
-                                plan.resolved = new ResolvedPlan("EXEC_COMBO", sc);
-                                DebugLog.probe("[GateOracle] 死亡序列演出已启动并完成（候选={} → 正规链自清）", sc);
+                                plan.resolved = null; // 审查修 F-07：触发成功不再固化候选
+                                DebugLog.probe("[GateOracle] 死亡序列演出已启动并完成（候选={} → 正规链自清；不固化 resolved）", sc);
                                 return true;
                             }
                             return false;
@@ -489,16 +677,23 @@ public final class GateOracle {
 
                         @Override
                         public void onDead(LivingEntity t) {
-                            // 复查修（刻意与 DEATH_KEY/EXEC_COMBO 不同）：本处**不做**硬证据复核、
-                            // 不还原、不落梯。触发模式写下的 TRUE 语义就是"死亡序列已激活"，对该类
-                            // Boss 而言 isAlive() 翻死正是预期（判据与 isAlive 同源），而它的演出
-                            // 由对面自己的 tick 启动、启动时刻完全可能晚于等待窗口（默认 10 tick）。
-                            // 若照 EXEC_COMBO 那样在 deathTime 证据缺失时判失败并退常规梯，梯尾
-                            // finishWithInlineDie 会经影杀 ExecutionFinalizer 强抹——正是本模式当初
-                            // 要规避的"快进死亡被对面管理系统 Integrity 恢复"失败模式。
-                            // 且本路径不写 plan.resolved，不存在"假 resolved 永久缓存"问题
-                            //（那才是 DEATH_KEY 必须回滚的原因），故只终结开门尝试即可
-                            OPENING.remove(t.getUUID());
+                            // 审查修 F-06/GATE-01：写 TRUE 本身可能让覆写 isAlive() 翻假，
+                            // 到期路由到 onDead 并非死亡证据。只认容器/流程硬证据；无证据按
+                            // onFail 语义还原候选+skipDeathSequence+落 runLadderTail（异常安全）。
+                            boolean hard = false;
+                            try {
+                                hard = t.isRemoved() || deathTimeOf(t) > 0;
+                            } catch (Throwable ex) {
+                                DebugLog.probe("[GateOracle] 死亡序列触发 onDead 硬证据读取异常: {}", ex.toString());
+                            }
+                            if (hard) {
+                                OPENING.remove(t.getUUID());
+                                plan.resolved = null; // 不固化；成功保留已写 TRUE（演出已实际完成）
+                                DebugLog.probe("[GateOracle] 死亡序列演出已启动并完成（候选={} 硬证据成立 → 正规链自清）", sc);
+                                return;
+                            }
+                            DebugLog.probe("[GateOracle] 死亡序列触发 onDead 无硬证据（仅名义翻死，未移除且 deathTime=0），按 onFail 语义还原候选退常规梯: {}", sc);
+                            onFail(t);
                         }
 
                         @Override
@@ -513,16 +708,18 @@ public final class GateOracle {
                         @Override
                         public void onFail(LivingEntity t) {
                             DebugLog.probe("[GateOracle] 死亡序列触发失败（窗口内未启动演出），还原候选退常规梯", sc);
-                            writeCandidateValue(sc, orig);
-                            plan.resolved = null;
-                            // 审查修 P2：原实现直接 finishWithInlineDie()，与本段注释及方案 §6.1
-                            // "窗口末未启动 → 退回 EXEC_COMBO 常规梯"不符——类里只要存在
-                            // deathSequence 命名候选，runLadderTail 首循环每次都吃掉它，
-                            // EXEC_COMBO 在每次击杀中都被跳过。置 skip 位后复入剩余梯
-                            skipDeathSequence = true;
-                            OpenResult rr = runLadderTail();
-                            if (rr != OpenResult.PENDING) {
+                            try {
+                                writeCandidateValue(sc, orig);
+                                plan.resolved = null;
+                                // 置 skip 位后复入剩余梯，避免同候选再触发再失败的往返
+                                skipDeathSequence = true;
+                                // 审查修 F-25/GATE-05：与 DEATH_KEY 两处同口径——runLadderTail
+                                // 异常（覆写 isAlive/isRemoved 抛异常、反射 Error 等）必须清 OPENING，
+                                // 否则该 UUID 永久 PENDING、影杀不再善后；返回非 PENDING 也清。
+                                resumeTail(GateAttempt.this::runLadderTail, t);
+                            } catch (Throwable ex) {
                                 OPENING.remove(t.getUUID());
+                                DebugLog.probe("[GateOracle] 死亡序列触发回滚异常（已清 OPENING）: {}", ex.toString());
                             }
                         }
                     });
@@ -539,43 +736,57 @@ public final class GateOracle {
         }
 
         /**
-         * EXEC_COMBO 组合验证：快照候选现值 → 写死态 → 同栈 die() → confirmDead
-         * （正规死亡链证据）。失败还原候选返回 FAIL；confirmDead 同步通过返回 SYNC；
-         * die 事件已发但硬证据未出（死亡流程异步启动中）挂窗口等裁决返回 ASYNC。
+         * EXEC_COMBO 单候选因果试探（审查修 F-07/GATE-02）：快照候选现值 → 写死态 →
+         * <b>读回确认写入生效且值确有变化</b> → 同栈 die() → confirmDead。
          * <p>
-         * 十五轮补充：die() 同栈已发 LivingDeathEvent 但硬证据（removed/deathTime）未出时
-         * （死亡序列异步启动型——deathSequenceActive 表演下一 tick 才递增 deathTime），
-         * 不再立即还原判失败——挂 pending 窗口等硬证据，窗口末裁决（成功补客户端同步，
-         * 失败还原候选+finalizeFallback）。立即还原会让"die 事件已发、死亡流程将启动"
-         * 的半开门状态被回滚，对面的遭遇系统把已发事件的死亡当"中断"恢复（实测
-         * restored 二阶段复制）。
+         * 调用前提：调用方 {@link #runCausalCombo} 已先做过不写候选的裸 die() 基线且失败——
+         * 因此本候选是“唯一被写入的死亡门字段 + 写入确认生效 + die 出现硬证据”的因果链，
+         * 而不是旧实现“任意候选写后 die 只要成功就保留并固化”。一次调用只写这一个候选，
+         * 失败/未生效/值无变化一律还原；成功不写 {@code plan.resolved}（不固化）。
+         * <p>
+         * 保留十五轮异步语义：die() 已发 LivingDeathEvent 但硬证据（removed/deathTime）未出时
+         * 不立即还原（半开门会被对面遭遇系统当成中断恢复），挂 pending 窗口等硬证据；
+         * 窗口末成功则保留该候选（已死亡，不缓存），失败则还原并继续下一个候选。
          */
-        private ComboOutcome execComboVerify(GateAnalyzer.StateCandidate sc) {
+        private ComboOutcome execComboVerify(GateAnalyzer.StateCandidate sc, int index) {
             // 审查修 P2（复查补，写后必还原）：orig 提到 try 外，使 catch 路径也能还原——
             // 异常可能发生在 writeCandidateValue(sc, deadVal) 之后、还原之前（如目标覆写
             // isAlive/isRemoved 在 confirmDead 内抛异常），原先直接 FAIL 返回会把候选死态
-            // 永久留在目标上（无 pending 事后收尾）。介质不可读时 writeCandidateValue 静默失败，无害
+            // 永久留在目标上（无 pending 事后收尾）。
             Object orig = null;
             try {
                 Object deadVal = deadValueOf(sc);
                 if (deadVal == null) return ComboOutcome.FAIL;
                 orig = snapshotCandidate(sc);
                 if (orig == null) return ComboOutcome.FAIL; // 介质不可读——该候选不可行
-                writeCandidateValue(sc, deadVal);
-                boolean diePosted;
-                try {
-                    DEATH_SEEN.clear();
-                    target.die(source);
-                    diePosted = DEATH_SEEN.contains(target.getUUID());
-                } catch (Exception e) {
-                    diePosted = false;
+                if (java.util.Objects.equals(orig, deadVal)) {
+                    DebugLog.probe("[GateOracle] EXEC_COMBO 候选死态值与原值相同，无因果意义，跳过: {}", sc);
+                    return ComboOutcome.FAIL;
                 }
+                writeCandidateValue(sc, deadVal);
+                if (!java.util.Objects.equals(snapshotCandidate(sc), deadVal)) {
+                    // 写未生效（如 I/J 字段 setFloat 收窄被吞）：不调 die（避免无谓副作用），还原并弃用
+                    writeCandidateValue(sc, orig);
+                    DebugLog.probe("[GateOracle] EXEC_COMBO 候选写入未生效（介质拒写/类型失配），已还原并跳过: {}", sc);
+                    return ComboOutcome.FAIL;
+                }
+                DEATH_SEEN.clear();
+                if (isDeadField(target)) {
+                    DebugLog.probe("[GateOracle] EXEC_COMBO 候选 {} 的 die() 跳过：dead 字段已为 true", sc);
+                } else {
+                    try {
+                        target.die(source);
+                    } catch (Exception e) {
+                        DebugLog.probe("[GateOracle] EXEC_COMBO 候选 die() 异常（按后续硬证据判定）: {}", e.toString());
+                    }
+                }
+                boolean diePosted = DEATH_SEEN.contains(target.getUUID());
                 if (confirmDead()) {
                     return ComboOutcome.SYNC;
                 }
                 if (diePosted) {
                     // die 事件已发但死亡流程异步启动中——挂窗口等硬证据（十五轮：异步确认）
-                    scheduleComboConfirm(sc, orig);
+                    scheduleComboConfirm(sc, orig, index);
                     return ComboOutcome.ASYNC; // 视为开门中——由 pending 裁决终态
                 }
                 writeCandidateValue(sc, orig);
@@ -584,7 +795,8 @@ public final class GateOracle {
                 if (orig != null) {
                     try {
                         writeCandidateValue(sc, orig);
-                    } catch (Exception ignored) {
+                    } catch (Exception restoreEx) {
+                        DebugLog.probe("[GateOracle] EXEC_COMBO 失败候选还原异常 {}: {}", sc, restoreEx.toString());
                     }
                 }
                 return ComboOutcome.FAIL;
@@ -594,8 +806,12 @@ public final class GateOracle {
         /** EXEC_COMBO 验证结果：SYNC=同栈硬证据确认死亡；ASYNC=die 事件已发挂窗口等裁决；FAIL=还原候选。 */
         private enum ComboOutcome { SYNC, ASYNC, FAIL }
 
-        /** EXEC_COMBO 异步确认（十五轮）：窗口末 removed/deathTime → 成功自清；否则还原候选退影杀。 */
-        private void scheduleComboConfirm(GateAnalyzer.StateCandidate sc, Object orig) {
+        /**
+         * EXEC_COMBO 异步确认（十五轮 + F-07）：窗口末硬证据成立 → 保留该候选并成功自清
+         * （不写 plan.resolved）；无硬证据/超时 → 还原该候选并从下一个死亡门候选续跑
+         * （异常安全，最终仍失败才走 finishWithInlineDie/finalizeFallback）。
+         */
+        private void scheduleComboConfirm(GateAnalyzer.StateCandidate sc, Object orig, int index) {
             DebugLog.probe("[GateOracle] die 已发事件但死亡流程异步启动中，挂窗口等待硬证据（候选={}）", sc);
             registerPending(ModConfig.GATE_ORACLE_WAIT_TICKS.get(),
                 new PendingVerifyRegistry.PendingTask() {
@@ -603,8 +819,8 @@ public final class GateOracle {
                     public boolean onVerify(LivingEntity t) {
                         if (confirmDead()) {
                             OPENING.remove(t.getUUID());  // 审查修 P1#1：异步成功终结开门尝试
-                            plan.resolved = new ResolvedPlan("EXEC_COMBO", sc);
-                            DebugLog.probe("[GateOracle] EXEC_COMBO 异步确认成功（候选={} → 正规死亡链自清）", sc);
+                            plan.resolved = null; // 审查修 F-07：EXEC_COMBO 候选成功不固化
+                            DebugLog.probe("[GateOracle] EXEC_COMBO 异步因果确认成功（基线失败→仅候选 {} 生效；保留该候选，不固化 resolved）", sc);
                             return true;
                         }
                         return false; // → onFail
@@ -620,13 +836,20 @@ public final class GateOracle {
                         // finalizeFallback 一次不跑 → 实体 isAlive=false 却不移除、影杀入口
                         // isAlive 早退 → 该 Boss 不可击杀（与"开门优先、抹除兜底、零退化"相反）。
                         // 硬证据成立 = 真死亡（保留死态不还原）；否则按 onFail 语义收尾
-                        if (t.isRemoved() || deathTimeOf(t) > 0) {
+                        boolean hard = false;
+                        try {
+                            hard = t.isRemoved() || deathTimeOf(t) > 0;
+                        } catch (Throwable ex) {
+                            DebugLog.probe("[GateOracle] EXEC_COMBO onDead 硬证据读取异常: {}", ex.toString());
+                        }
+                        if (hard) {
                             OPENING.remove(t.getUUID());
-                            plan.resolved = new ResolvedPlan("EXEC_COMBO", sc);
+                            plan.resolved = null; // 不固化
+                            DebugLog.probe("[GateOracle] EXEC_COMBO 异步因果确认成功（onDead 硬证据成立；候选={}，不固化 resolved）", sc);
                             return;
                         }
                         DebugLog.probe("[GateOracle] EXEC_COMBO onDead 无硬证据（判据名义翻死但死亡流程未启动），"
-                            + "还原候选退影杀善后");
+                            + "还原候选并继续后续候选/兜底");
                         onFail(t);
                     }
 
@@ -639,10 +862,15 @@ public final class GateOracle {
 
                     @Override
                     public void onFail(LivingEntity t) {
-                        DebugLog.probe("[GateOracle] EXEC_COMBO 异步确认失败（死亡流程未启动），还原候选退影杀");
-                        writeCandidateValue(sc, orig);
-                        plan.resolved = null;
-                        finishWithInlineDie();  // 内部已清 OPENING
+                        DebugLog.probe("[GateOracle] EXEC_COMBO 异步确认失败（死亡流程未启动），还原候选并继续后续梯: {}", sc);
+                        try {
+                            writeCandidateValue(sc, orig);
+                            plan.resolved = null;
+                            resumeTail(() -> runCausalCombo(index + 1, false), t);
+                        } catch (Throwable ex) {
+                            OPENING.remove(t.getUUID());
+                            DebugLog.probe("[GateOracle] EXEC_COMBO 异步失败回滚异常（已清 OPENING）: {}", ex.toString());
+                        }
                     }
                 });
         }
@@ -716,49 +944,34 @@ public final class GateOracle {
         }
 
         /**
-         * resolved 快路径执行（审查修 P2#1：返回结果 OpenResult——EXEC_COMBO 需区分
-         * 同步确认与异步窗口两种"成功"；失败返回 null 由调用方作废重走梯）。
+         * resolved 快路径执行（仅已证明的 KILL_TOOL / DEATH_KEY / INLINE_DIE；验证照常，
+         * 失败返回 null 由调用方作废重走梯）。EXEC_COMBO 候选与 deathSequence 触发成功
+         * 不再写入 plan.resolved（审查修 F-07），旧 POLL_SILENT/LOUD_SET 轮询梯已删除。
          */
         private OpenResult applyResolved(ResolvedPlan rp) {
             return switch (rp.mode()) {
-                case "KILL_TOOL" -> invokeKillTool((GateAnalyzer.KillToolCandidate) rp.handle()) && confirmDead()
-                    ? OpenResult.SYNC_DEAD : null;
-                // 审查修 P1#3：EXEC_COMBO 回放（原缺失——resolved 写了但 default->false 立即作废，
-                // 每次击杀重走全梯，命中前的失败候选各调一次 die() 副作用按候选数重复）
-                case "EXEC_COMBO" -> {
-                    GateAnalyzer.StateCandidate sc = (GateAnalyzer.StateCandidate) rp.handle();
-                    active = sc;
-                    yield switch (execComboVerify(sc)) {  // 快照→写死态→die→confirmDead→失败还原，内部自洽
-                        case SYNC -> OpenResult.SYNC_DEAD;
-                        case ASYNC -> OpenResult.PENDING;
-                        case FAIL -> null;
-                    };
-                }
-                case "POLL_SILENT" -> {
-                    GateAnalyzer.StateCandidate sc = (GateAnalyzer.StateCandidate) rp.handle();
-                    active = sc;
-                    probeDeadValue = deadValueOf(sc);
-                    if (probeDeadValue == null) yield null;
-                    writeKillStateSilently();
-                    scheduleWait(this::onTimeoutLoud);
-                    yield OpenResult.PENDING; // 等待窗口是验证的一部分
-                }
-                case "LOUD_SET" -> {
-                    GateAnalyzer.StateCandidate sc = (GateAnalyzer.StateCandidate) rp.handle();
-                    active = sc;
-                    probeDeadValue = deadValueOf(sc);
-                    if (probeDeadValue == null) yield null;
-                    loudWrite();
-                    scheduleWait(this::onTimeoutDie);
-                    yield OpenResult.PENDING;
+                case "KILL_TOOL" -> {
+                    GateAnalyzer.KillToolCandidate kt = (GateAnalyzer.KillToolCandidate) rp.handle();
+                    if (kt.removalLike) yield null; // 降级候选永不调用（F-23/GATE-03）
+                    if (!killToolsTried.add(killToolKey(kt))) {
+                        DebugLog.probe("[GateOracle] KILL_TOOL resolved 回放跳过（本次开门已调用过）{}", kt);
+                        yield null;
+                    }
+                    UUID uuid = target.getUUID();
+                    DEATH_SEEN.clear();
+                    yield invokeKillTool(kt) && killToolConfirmed(uuid) ? OpenResult.SYNC_DEAD : null;
                 }
                 case "INLINE_DIE" -> {
+                    if (isDeadField(target)) {
+                        DebugLog.probe("[GateOracle] INLINE_DIE resolved 回放跳过：dead 字段已为 true（作废 resolved 走梯）");
+                        yield null;
+                    }
                     try {
                         target.die(source);
                     } catch (Exception e) {
                         yield null;
                     }
-                    yield confirmDead() ? OpenResult.SYNC_DEAD : null;
+                    yield confirmDeadSafe() ? OpenResult.SYNC_DEAD : null;
                 }
                 // v1.4.9 第三部分：死亡钥匙回放（首杀裁决产物直用，验证照常）
                 case "DEATH_KEY" -> {
@@ -769,93 +982,37 @@ public final class GateOracle {
             };
         }
 
-        // ==================== 等待/降级链 ====================
-
-        /** 挂有界等待：窗口内死亡（含覆写 isAlive 翻死）= 开门成功；超时 onFail 降级。
-         * 审查修 P2#4 标注：POLL_SILENT/LOUD_SET 轮询型梯级自七轮 EXEC_COMBO 取代后未接线
-         * （run() 只产生 KILL_TOOL/EXEC_COMBO/INLINE_DIE 三种 mode）——本方法与
-         * applyResolved 轮询分支保留作轮询型 Boss（tick 消费许可而非 die 覆写）预留，
-         * 当前不可达。 */
-        private void scheduleWait(Runnable onTimeout) {
-            int wait = ModConfig.GATE_ORACLE_WAIT_TICKS.get();
-            registerPending(wait, new PendingVerifyRegistry.PendingTask() {
-                    @Override
-                    public boolean onVerify(LivingEntity t) {
-                        // 审查修 P3（预留项正确性）：PendingVerifyRegistry 对 onVerify 返回 true
-                        // 视为成功，此后**不再**回调 onDead/onFail —— 若不在此清 OPENING，
-                        // 将来把本梯级接线到轮询型 Boss 时，成功路径会永久残留该目标
-                        // （后续 tryOpen 恒 PENDING → saturationKill 直接 return →
-                        // finalizeFallback 永不调度 = 不可击杀死锁）。本方法当前不可达
-                        // （run() 不产生 POLL_SILENT/LOUD_SET），属"修好预留避免接线踩坑"
-                        if (isDeadish(t)) {
-                            OPENING.remove(t.getUUID());
-                            DebugLog.probe("[GateOracle] 轮询型等待：窗口内目标进入死亡态（预留梯级成功）");
-                            return true;
-                        }
-                        return false; // 窗口到点仍未死 → onFail 降级
-                    }
-
-                    @Override
-                    public void onDead(LivingEntity t) {
-                        OPENING.remove(t.getUUID());
-                        DebugLog.probe("[GateOracle] 开门成功：等待窗口内目标进入死亡（正规链自清）");
-                    }
-
-                    @Override
-                    public void onCancel() {
-                        // 弱引用死亡收尾（防御性：匿名任务捕获外部 this 强引用 target，
-                        // 当前不可达——见 triggerDeathSequence 同款注释）
-                        OPENING.remove(target.getUUID());
-                    }
-
-                    @Override
-                    public void onFail(LivingEntity t) {
-                        onTimeout.run();
-                    }
-                });
-        }
-
-        /** 梯级2：响写（data.set() 触发回调链——回调型死亡逻辑挂在通知上，写入必须"响"）。 */
-        private void onTimeoutLoud() {
-            if (active != null && active.kind.name().endsWith("_DATA_ITEM") && probeDeadValue != null) {
-                loudWrite();
-                plan.resolved = new ResolvedPlan("LOUD_SET", active);
-                scheduleWait(this::onTimeoutDie);
-                DebugLog.probe("[GateOracle] 静默写超时，改响写等待（候选={}）", active);
-                return;
-            }
-            // 字段型候选无"响"通道——直接梯级3
-            onTimeoutDie();
-        }
-
-        /** 梯级3：同栈 die()（主动型：die 覆写消费旗标）；确认失败退影杀善后段。 */
-        private void onTimeoutDie() {
-            finishWithInlineDie();
-        }
-
-        /** 同栈 die() 终结尝试（升级梯末端 / 候选探针全败直达）：成功记 resolved，失败补跑影杀善后段。 */
+        /**
+         * 同栈 die() 终结尝试（升级梯末端 / 基线+候选全败）：同步硬证据成立记 INLINE_DIE，
+         * 失败补跑 finalizeFallback。
+         * <p>
+         * 与 ExecutionFinalizer（fix-c 后契约）对齐：本方法 confirmDead 仍只认容器/流程硬证据
+         * （isRemoved || deathTime&gt;0）。若 die 已置 dead=true 但目标存活/未移除导致此处确认失败，
+         * finalizeFallback 仍会被调用并返回 FAILED——ExecutionFinalizer 对 dead=true 但存活/
+         * 未移除的目标仍执行移除链，不会出现旧版"dead 早退整段跳过 → FAILED 却无人移除"的空跑；
+         * 调用方（ShadowKillHelper/HealingBlockEffect）对 FAILED 直接返回、不双跑。
+         */
         private OpenResult finishWithInlineDie() {
             OPENING.remove(target.getUUID());
-            // 审查修 v1.4.9.10：die 与 confirmDead 分开 catch——die 已执行而验证异常时
-            // 不能当作"未死"直接跑处决善后（ExecutionFinalizer 已补 dead 判据，双保险）
+            // die 与 confirmDead 分开 try：die 已执行而验证异常时不能当作"未死"跳过善后
             boolean died = false;
-            try {
-                target.die(source);
+            if (isDeadField(target)) {
+                DebugLog.probe("[GateOracle] 同栈 die 兜底跳过：dead 字段已为 true（避免重复派发 LivingDeathEvent）");
                 died = true;
-            } catch (Exception e) {
-                DebugLog.probe("[GateOracle] die() 异常: {}", e.toString());
+            } else {
+                try {
+                    target.die(source);
+                    died = true;
+                } catch (Exception e) {
+                    DebugLog.probe("[GateOracle] die() 异常: {}", e.toString());
+                }
             }
             boolean dead = false;
             if (died) {
-                try {
-                    dead = confirmDead();
-                } catch (Exception e) {
-                    dead = deathTimeOf(target) > 0 || target.isRemoved();
-                    DebugLog.probe("[GateOracle] confirmDead 异常（按免死态判据）: {}", e.toString());
-                }
+                dead = confirmDeadSafe();
             }
             if (dead) {
-                plan.resolved = new ResolvedPlan("INLINE_DIE", active);
+                plan.resolved = new ResolvedPlan("INLINE_DIE", null);
                 DebugLog.probe("[GateOracle] 同栈 die() 开门成功（正规链自清）");
                 return OpenResult.SYNC_DEAD;
             }
@@ -863,12 +1020,18 @@ public final class GateOracle {
             DebugLog.probe("[GateOracle] 升级梯全败，退影杀善后段 target={}", target);
             try {
                 finalizeFallback.run();
-            } catch (Exception ignored) {
+            } catch (Exception ex) {
+                DebugLog.probe("[GateOracle] finalizeFallback 异常: {}", ex.toString());
             }
             return OpenResult.FAILED;
         }
 
         // ==================== KILL_TOOL（签名闸 + 常量回放 + 双条件验证） ====================
+
+        /** KILL_TOOL 同一工具的去重键（类名+方法名+描述符；同名重载视为不同工具）。 */
+        private static String killToolKey(GateAnalyzer.KillToolCandidate kt) {
+            return kt.owner + "#" + kt.name + kt.desc;
+        }
 
         /**
          * KILL_TOOL 调用（§3 v3 签名闸硬性）：
@@ -896,8 +1059,14 @@ public final class GateOracle {
             }
         }
 
-        /** 签名闸实参组装：Entity 参恰一个传 target；UUID 参传 uuid；其余按类型从常量回放取。不可推导返回 null（弃用）。 */
+        /**
+         * 签名闸实参组装（审查修 F-24/GATE-04）：consts 与参数位一一对齐（长度必须等于参数个数）。
+         * Entity 参恰一个传 target；UUID 参传 target.uuid；其余参数位只取<b>该位置</b>的常量
+         * 并做严格类型转换——任何一位为 null（未恢复/不等式/分支汇合）或类型不符即整体返回 null
+         * （弃用候选），不再按类型在共享列表里线性找第一个匹配（防多位同型参数共用首值/混入前置常量）。
+         */
         private Object[] buildKillToolArgs(Class<?>[] params, java.util.List<Object> consts) {
+            if (consts == null || consts.size() != params.length) return null;
             Object[] args = new Object[params.length];
             int entitySlots = 0;
             for (int i = 0; i < params.length; i++) {
@@ -908,7 +1077,7 @@ public final class GateOracle {
                 } else if (p == UUID.class) {
                     args[i] = target.getUUID();
                 } else {
-                    Object c = pickConst(consts, p);
+                    Object c = convertConst(consts.get(i), p);
                     if (c == null) return null;
                     args[i] = c;
                 }
@@ -916,23 +1085,24 @@ public final class GateOracle {
             return entitySlots == 1 ? args : null;
         }
 
-        /** 按类型从常量序列取第一个匹配值（顺序回放）。 */
-        private static Object pickConst(java.util.List<Object> consts, Class<?> type) {
-            for (Object c : consts) {
-                // 审查修 P1#2：布尔字面量在字节码里编译为 ICONST（收集为 Integer），
-                // JVM 不允许 Boolean 走 LDC——原 instanceof Boolean 分支恒 false，
-                // killEntity(target, true) 型工具的 boolean 回放静默失效
-                if (type == boolean.class && c instanceof Integer bi) return bi != 0;
-                if (type == boolean.class && c instanceof Boolean b) return b;
-                if (type == int.class && c instanceof Integer i) return i;
-                if (type == long.class && c instanceof Long l) return l;
-                if (type == float.class && c instanceof Float f) return f;
-                if (type == double.class && (c instanceof Double || c instanceof Float)) {
-                    return c instanceof Float fl ? fl.doubleValue() : c;
-                }
-                if (type == String.class && c instanceof String s) return s;
-                if (type == Object.class) return c;
+        /** 单个参数位的常量严格转换（JVM 栈型必须与参数类型相容；Integer 布尔转换保留——
+         *  boolean 字面量在字节码里编译为 ICONST，JVM 不允许 Boolean 走 LDC）。 */
+        private static Object convertConst(Object c, Class<?> type) {
+            if (c == null) return null;
+            if (type == boolean.class) {
+                if (c instanceof Integer bi) return bi != 0;
+                if (c instanceof Boolean b) return b;
+                return null;
             }
+            if (type == int.class) return c instanceof Integer ? c : null;
+            if (type == long.class) return c instanceof Long ? c : null;
+            if (type == float.class) return c instanceof Float ? c : null;
+            if (type == double.class) {
+                if (c instanceof Double) return c;
+                return c instanceof Float fl ? fl.doubleValue() : null;
+            }
+            if (type == String.class) return c instanceof String ? c : null;
+            if (type == Object.class) return c;
             return null;
         }
 
@@ -964,98 +1134,10 @@ public final class GateOracle {
             return Class.forName(name, false, GateOracle.class.getClassLoader());
         }
 
-        // ==================== 语义探针（静默可逆） ====================
+        // ==================== 死态值推导 ====================
 
-        /**
-         * 静默可逆探针（§6 probeSteps）：翻转候选 → liveness 翻转验证 → 无条件还原。
-         * 通过时 {@link #flipAndObserve} 记录死态值（使 liveness 翻死的那一侧值）供击杀写复用；
-         * 还原失败（finally 还原后 liveness 仍翻转）视为通道不可用，返回 false 不缓存（§9 纪律）。
-         */
-        private boolean probeReversible(GateAnalyzer.StateCandidate sc) {
-            try {
-                boolean aliveBefore = target.isAlive();
-                Object deadVal = flipAndObserve(sc);
-                if (deadVal == NOT_A_CANDIDATE) return false;
-                boolean aliveAfter = target.isAlive();
-                // 通过 = 探针翻转成功（死态值非 null）且还原成功（liveness 回到探针前值）
-                return deadVal != null && aliveAfter == aliveBefore;
-            } catch (Exception e) {
-                return false;
-            }
-        }
-
-        /** 非候选哨兵（flipAndObserve 无法解析介质）。 */
+        /** 不可用哨兵（DataItem 运行时定型/写值防线共用；绝不可写入目标槽）。 */
         private static final Object NOT_A_CANDIDATE = new Object();
-
-        /**
-         * 候选翻转并观察，返回"死态值"（使 isAlive 变 false 的写入值）；探针失败返回 null；
-         * 介质不可用返回 {@link #NOT_A_CANDIDATE}。内部 finally 无条件还原。
-         */
-        private Object flipAndObserve(GateAnalyzer.StateCandidate sc) throws Exception {
-            switch (sc.kind) {
-                case PERMIT_FIELD: {
-                    Field f = resolveInstanceField(sc);
-                    if (f == null) return NOT_A_CANDIDATE;
-                    Object orig = f.get(target);
-                    if (!(orig instanceof Boolean b)) return NOT_A_CANDIDATE;
-                    try {
-                        boolean before = target.isAlive();
-                        f.set(target, !b);
-                        boolean deadSide = !target.isAlive() && before;
-                        return deadSide ? !b : null;
-                    } finally {
-                        f.set(target, orig);
-                    }
-                }
-                case PERMIT_DATA_ITEM:
-                case PROGRESS_DATA_ITEM: {
-                    DataItemMedium medium = resolveDataItem(sc);
-                    if (medium == null) return NOT_A_CANDIDATE;
-                    Object orig = HealthUtil.readDataItemValue(medium.item());
-                    Object deadVal = dataItemDeadValue(orig, sc);
-                    if (deadVal == NOT_A_CANDIDATE || deadVal == null) return deadVal;
-                    try {
-                        boolean before = target.isAlive();
-                        HealthUtil.writeDataItemValue(medium.item(), deadVal);
-                        boolean deadSide = !target.isAlive() && before;
-                        return deadSide ? deadVal : null;
-                    } finally {
-                        HealthUtil.writeDataItemValue(medium.item(), orig);
-                    }
-                }
-                case PROGRESS_FIELD: {
-                    Field f = resolveInstanceField(sc);
-                    if (f == null) return NOT_A_CANDIDATE;
-                    float orig = f.getFloat(target);
-                    Float deadVal = progressDeadValue(orig, sc);
-                    if (deadVal == null) return NOT_A_CANDIDATE;
-                    try {
-                        boolean before = target.isAlive();
-                        f.setFloat(target, deadVal);
-                        boolean deadSide = !target.isAlive() && before;
-                        return deadSide ? (Object) deadVal : null;
-                    } finally {
-                        f.setFloat(target, orig);
-                    }
-                }
-                case DERIVED_BLOOD_FIELD: {
-                    // 派生血（isDeadOrDying 委托 float 比 0）：探针 = 写 0 验证 isDeadOrDying 翻转
-                    Field f = resolveInstanceField(sc);
-                    if (f == null) return NOT_A_CANDIDATE;
-                    float orig = f.getFloat(target);
-                    try {
-                        boolean before = target.isDeadOrDying();
-                        f.setFloat(target, 0.0F);
-                        boolean deadSide = target.isDeadOrDying() && !before;
-                        return deadSide ? (Object) Float.valueOf(0.0F) : null;
-                    } finally {
-                        f.setFloat(target, orig);
-                    }
-                }
-                default:
-                    return NOT_A_CANDIDATE;
-            }
-        }
 
         /**
          * 死态写入值推导（resolved 快路径 / DATA_ITEM 运行时定型共用）。
@@ -1130,69 +1212,65 @@ public final class GateOracle {
             return cur <= 0.0F ? cur - 1.0F : 0.0F;
         }
 
-        // ==================== 击杀写介质 ====================
-
-        /** 静默击杀写（轮询型）：DataItem.value 字段直写 / 实例字段直写——回调零触发，tick 轮询照常读到。 */
-        private void writeKillStateSilently() {
-            if (active.kind.name().endsWith("_DATA_ITEM")) {
-                DataItemMedium medium = resolveDataItem(active);
-                if (medium != null) {
-                    HealthUtil.writeDataItemValue(medium.item(), probeDeadValue);
-                }
-            } else {
-                Field f = resolveInstanceField(active);
-                if (f != null) {
-                    try {
-                        if (probeDeadValue instanceof Boolean b) {
-                            f.setBoolean(target, b);
-                        } else if (probeDeadValue instanceof Float fl) {
-                            f.setFloat(target, fl);
-                        } else if (probeDeadValue instanceof Integer in) {
-                            f.setInt(target, in);
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        }
-
-        /** 响写（回调型）：data.set() 走完整回调链（onSyncedDataUpdated/setter 通知——写入必须"响"）。 */
-        @SuppressWarnings({"unchecked", "rawtypes"})
-        private void loudWrite() {
-            DataItemMedium medium = resolveDataItem(active);
-            if (medium == null) return;
-            try {
-                target.getEntityData().set((EntityDataAccessor) medium.accessor(), probeDeadValue);
-            } catch (Exception e) {
-                DebugLog.probe("[GateOracle] 响写异常: {}", e.toString());
-            }
-        }
-
         // ==================== 介质解析 ====================
 
         /** DataItem 槽介质：accessor 静态字段 → 槽 id → itemsById 条目。 */
         private record DataItemMedium(EntityDataAccessor<?> accessor, Object item) {
         }
 
+        /**
+         * DataItem 槽解析（审查修 F-07 owner 校验）：先按候选记录 owner（字节码声明类）在目标
+         * 类链上定位静态 accessor，并要求 HealthUtil.resolveDataItem（按名称查找的公共路径）
+         * 解析出的 accessor 与 owner 字段是同一实例；不一致（子类同名遮蔽等）即弃用该候选，
+         * 防止写错槽。hidden class 剥离口径与 GateAnalyzer 一致。
+         */
         private DataItemMedium resolveDataItem(GateAnalyzer.StateCandidate sc) {
-            // v1.4.9 复查修 P3-1：定位逻辑已下沉 HealthUtil.resolveDataItem（公共方法），
-            // 此处委托防两份实现漂移（hidden-class 适配等修复只落公共版）
+            EntityDataAccessor<?> expected = resolveOwnedAccessor(sc);
+            if (expected == null) return null;
             HealthUtil.ResolvedDataItem r = HealthUtil.resolveDataItem(target, sc.name);
-            return r == null ? null : new DataItemMedium(r.accessor(), r.item());
+            if (r == null || r.accessor() != expected) return null;
+            return new DataItemMedium(r.accessor(), r.item());
+        }
+
+        /** 按候选 owner/name 精确定位 owner 类（或其后代继承链）声明的静态 accessor 值。 */
+        private EntityDataAccessor<?> resolveOwnedAccessor(GateAnalyzer.StateCandidate sc) {
+            try {
+                Class<?> origin = findClassByJvmName(target.getClass(), sc.owner);
+                if (origin == null) return null;
+                for (Class<?> c = origin; c != null && c != Object.class; c = c.getSuperclass()) {
+                    try {
+                        Field f = c.getDeclaredField(sc.name);
+                        if (!Modifier.isStatic(f.getModifiers())) continue;
+                        if (!EntityDataAccessor.class.isAssignableFrom(f.getType())) continue;
+                        f.setAccessible(true);
+                        if (f.get(null) instanceof EntityDataAccessor<?> acc) return acc;
+                    } catch (NoSuchFieldException ignored) {
+                    }
+                }
+                return null;
+            } catch (Exception e) {
+                return null;
+            }
         }
 
         /**
-         * 实例字段介质：沿 target 类链按名找非静态字段（hidden class 场景必须——hidden 实例
-         * 不是原始类的 isInstance，Class.forName(owner)+isInstance 校验恒 false；普通场景
-         * target 链即声明链，等价。capability/外部宿主形态 v1 不追——链上找不到即弃）。
+         * 实例字段介质（审查修 F-07）：按候选 owner（字节码字段持有类）在 target 类链精确定位
+         * 声明类并从该处向上解析非静态字段，同时校验字段描述符与候选 desc 一致——不再只按
+         * 名字沿链查找（子类同名字段遮蔽时旧实现会写错字段）。hidden class 场景必须：
+         * hidden 实例不是原始类的 isInstance，Class.forName(owner)+isInstance 恒 false；
+         * target 链第一层即 hidden 类，jvmNameStripHidden 后与字节码 owner 对齐。
+         * capability/外部宿主形态 v1 不追——链上找不到即弃。
          */
         private Field resolveInstanceField(GateAnalyzer.StateCandidate sc) {
             if (sc.staticField) return null;
             try {
-                for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                Class<?> origin = findClassByJvmName(target.getClass(), sc.owner);
+                if (origin == null) return null;
+                for (Class<?> c = origin; c != null && c != Object.class; c = c.getSuperclass()) {
                     try {
                         Field f = c.getDeclaredField(sc.name);
                         if (Modifier.isStatic(f.getModifiers())) continue;
+                        if (!org.objectweb.asm.Type.getDescriptor(f.getType()).equals(sc.desc)) continue;
                         f.setAccessible(true);
                         return f;
                     } catch (NoSuchFieldException ignored) {
@@ -1202,6 +1280,15 @@ public final class GateOracle {
             } catch (Exception e) {
                 return null;
             }
+        }
+
+        /** 类链内按字节码 JVM 名（hidden 后缀剥离口径同 GateAnalyzer）定位目标链上的类。 */
+        private static Class<?> findClassByJvmName(Class<?> start, String ownerJvm) {
+            if (ownerJvm == null) return null;
+            for (Class<?> c = start; c != null && c != Object.class; c = c.getSuperclass()) {
+                if (GateAnalyzer.jvmNameStripHidden(c).equals(ownerJvm)) return c;
+            }
+            return null;
         }
 
         // ==================== 死亡确认 ====================
@@ -1214,11 +1301,50 @@ public final class GateOracle {
          * 九轮实测误报教训：LivingDeathEvent 是弱证据——die() 同栈早期就 post 事件（BossBar 清了、
          * 事件簿记都跑了），但 die 覆写可能中途拦截，实体没死（起源·本末终始：EXEC_COMBO 判成功
          * 1 秒后同一实体复活续战）；只认"实体进入移除/死亡流程"的硬证据，事件仅留作 despawn
-         * 区分的观测记录不参与判定。
+         * 区分的观测记录不参与判定。KILL_TOOL 的死亡事件/状态双条件另见
+         * {@link #killToolConfirmed(UUID)}（仅 isRemoved 不认）。
          */
         private boolean confirmDead() {
             if (!isDeadish(target)) return false;
             return target.isRemoved() || deathTime() > 0;
+        }
+
+        /** confirmDead 的异常安全包装：覆写 isAlive/isRemoved 抛异常时按容器/流程硬证据兜底。 */
+        private boolean confirmDeadSafe() {
+            try {
+                return confirmDead();
+            } catch (Exception e) {
+                DebugLog.probe("[GateOracle] confirmDead 异常（按容器/硬证据兜底）: {}", e.toString());
+                return deathTimeOf(target) > 0 || target.isRemoved();
+            }
+        }
+
+        /**
+         * KILL_TOOL 成功判据（审查修 F-23/GATE-03）：不能只凭 isRemoved——despawn/remove 型一次性
+         * 移除没有死亡事件/掉落。必须满足其一：
+         * <ol>
+         *   <li>deathTime&gt;0：死亡动画/流程已启动；</li>
+         *   <li>本次调用观测到 target 的 LivingDeathEvent（DEATH_SEEN），且死亡流程状态真正落地
+         *       （vanilla dead 字段为真或 target 已被移除）——死亡事件被第三方 cancel 后 dead
+         *       仍为假且未移除则不算成功。</li>
+         * </ol>
+         * 纯 isRemoved（无事件且未置 dead）一律不认；despawn/remove 命名候选在调用前已降级。
+         */
+        private boolean killToolConfirmed(UUID uuid) {
+            if (deathTimeOf(target) > 0) return true;
+            if (!DEATH_SEEN.contains(uuid)) return false;
+            return isDeadField(target) || target.isRemoved();
+        }
+
+        /** 直读 LivingEntity.dead（Mixin accessor；读取异常保守 false）。 */
+        private static boolean isDeadField(LivingEntity t) {
+            try {
+                return ((com.ayin90723.adventure_power.mixin.LivingEntityFieldsAccessor) (Object) t)
+                    .adventure_power$isDead();
+            } catch (Throwable ex) {
+                DebugLog.probe("[GateOracle] dead 字段读取异常: {}", ex.toString());
+                return false;
+            }
         }
 
         /**
@@ -1228,6 +1354,16 @@ public final class GateOracle {
          */
         private static boolean isDeadish(LivingEntity t) {
             return !t.isAlive() || t.isRemoved() || deathTimeOf(t) > 0;
+        }
+
+        /** pending 回调侧的硬死亡证据读取（异常按无证据处理，防吞异常致 OPENING 残留）。 */
+        private boolean hardDeadEvidence(LivingEntity t) {
+            try {
+                return t.isRemoved() || deathTimeOf(t) > 0;
+            } catch (Throwable ex) {
+                DebugLog.probe("[GateOracle] onDead 硬证据读取异常（按无证据处理）: {}", ex.toString());
+                return false;
+            }
         }
 
         private static int deathTimeOf(LivingEntity t) {

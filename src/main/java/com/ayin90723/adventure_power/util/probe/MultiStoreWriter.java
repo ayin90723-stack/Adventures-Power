@@ -221,13 +221,35 @@ public final class MultiStoreWriter {
      * 门禁直通道写后验证失败升级（dc2e5a4 信号）：原版主槽已是分量 A（直通道已写
      * {@code writeValue}），差值推断 B 并分配重写。
      *
+     * <p>
+     * 审查修 v1.4.9.11（F-04/ENG-01）：调用方已在锚点把主槽 A 写成 {@code writeValue}。
+     * 所有失败出口（含 {@code !enabled} 配置关/封存）都必须把 A 还原为写前快照
+     * {@code aBefore}——不能停留在 {@code writeValue}（那只在 {@code D < B} 时抬高合成
+     * 读数=治疗），也不能回写"当前 A"（那正是 {@code writeValue} 本身）。
+     *
      * @param readingBefore 直通道写入前的合成读数（damage = readingBefore − writeValue）
      * @param after         直通道写入后的合成读数（调用方 probeFresh 已读，免重复调用）
+     * @param aBefore       锚点写入前的主槽 A 原始值（probeFresh 在 setAllHealthLikeRaw 之前快照）
+     */
+    public static boolean upgradePrimarySlot(LivingEntity target, float writeValue, float readingBefore,
+                                             float after, float aBefore) {
+        float bCur = Math.max(0.0F, after - writeValue);
+        if (!enabled(target)) {
+            // 配置关/复验封存：不能进 upgradeCore，但锚点写已落地——撤销它
+            restoreA(target, true, null, aBefore);
+            return false;
+        }
+        return upgradeCore(target, writeValue, readingBefore, bCur, true, null, aBefore);
+    }
+
+    /**
+     * 兼容重载（旧调用方无写前 A 快照）：按加法合成反推写前 A = readingBefore − bCur。
+     * 新代码应优先传 {@code probeFresh} 在锚点写前快照的 {@code aBefore}（不受合成公式误差影响）。
      */
     public static boolean upgradePrimarySlot(LivingEntity target, float writeValue, float readingBefore, float after) {
-        if (!enabled(target)) return false;
         float bCur = Math.max(0.0F, after - writeValue);
-        return upgradeCore(target, writeValue, readingBefore, bCur, true, null);
+        float aBefore = Math.max(0.0F, readingBefore - bCur);
+        return upgradePrimarySlot(target, writeValue, readingBefore, after, aBefore);
     }
 
     // ==================== 入口三：槽/图插针命中升级 ====================
@@ -236,15 +258,28 @@ public final class MultiStoreWriter {
      * 单分量插针命中后的升级：分量 A = 刚命中的通路（{@code HealthUtil} 单分量缓存
      * 当前条目，已写入 {@code writeValue}），差值推断 B 并分配重写。
      *
+     * <p>
+     * 审查修 v1.4.9.11（F-04/ENG-01）：进入时 A 已被单分量命中写成 {@code writeValue}；
+     * 写前 A 由加法合成反推 {@code aOrig = readingBefore − bCur}（{@code readingBefore = A_orig + B}、
+     * {@code after = writeValue + B}）。所有失败出口（含 {@code !enabled}）都把 A 还原为该原值。
+     *
      * @param readingBefore 本轮任何写入前的合成读数
      */
     public static boolean upgrade(LivingEntity target, float writeValue, float readingBefore) {
-        if (!enabled(target)) return false;
         GraphWritePath aSnap = HealthUtil.getCachedGraphPath(target);
-        if (aSnap == null || aSnap.reverse()) return false; // 承伤累计分量参与合成：不 supported，回落既有梯
+        // 仅 reverse（承伤累计：参数=累计承伤值）分量不接管，由调用方按命中快照撤销单分量写；
+        // 位打包/scale 分量已由 GraphWritePath（bitPacked/scale）在读写链支持，可正常升级接管。
+        if (aSnap == null || aSnap.reverse()) return false;
         float after = HealthUtil.getEffectiveHealth(target);
         float bCur = Math.max(0.0F, after - writeValue);
-        return upgradeCore(target, writeValue, readingBefore, bCur, false, aSnap);
+        float aOrig = Math.max(0.0F, readingBefore - bCur);
+        if (!enabled(target)) {
+            // 配置关/复验封存：撤销单分量锚点写（A 已写成 writeValue）
+            restoreA(target, false, aSnap, aOrig);
+            HealthUtil.dropCachedWritePath(target);
+            return false;
+        }
+        return upgradeCore(target, writeValue, readingBefore, bCur, false, aSnap, aOrig);
     }
 
     // ==================== 升级核心 ====================
@@ -254,27 +289,32 @@ public final class MultiStoreWriter {
      * B 写 {@code B_new}、A 重写 {@code A_new}（B 优先承伤分配）→ 终态验证 →
      * 缓存双分量通路 + 下 tick 复验。
      * <p>
-     * 失败语义（复查修同步）：A 写失败（只回滚 B）/ 终态验证失败（回滚 A+B）/ 任意异常
-     * （回滚 A+B，以 {@code wroteB} 守卫确保只在"确实写过 B"时动 B；A 的还原值 aCur 在任何
-     * 写入之前取好，写回同值无害）三条路径都会**回滚已落地的分量**（{@link #restoreBoth}，
-     * 写入的逆序 A→B），通路缓存作废并发出级联信号，调用方继续走既有梯（L3/L4/raw）。
-     * 注：{@code writeSecondary} 返回 null 时 B 未被写入（其内部各候选已自行还原），无需回滚。
+     * 失败语义（审查修 v1.4.9.11 F-04 重写）：调用方进入时 A 已被锚点/单分量命中写成
+     * {@code writeValue}，{@code aOrig} 是调用方在写入前快照（或按加法合成反推）的<b>真实写前 A</b>。
+     * 所有失败出口都用 {@code aOrig} 还原 A（不再读取"当前 A"当写前值——那正是 {@code writeValue}）：
+     * <ul>
+     *   <li>{@code writeSecondary} 返回 null：B 未落地（命中但不可接管/验证失败已还原），仅还原 A；</li>
+     *   <li>A 重写失败：还原 B 与 A；</li>
+     *   <li>终态验证失败 / 任意异常：回滚 A+B（{@code wroteB} 守卫决定是否动 B）。</li>
+     * </ul>
+     * 这样即使 B 未被清掉且伤害 {@code D < B}（{@code writeValue = A + (B−D) > A}），失败后
+     * 合成读数仍回到写前 {@code readingBefore}，绝不反升成"治疗"。
      */
     private static boolean upgradeCore(LivingEntity target, float writeValue, float readingBefore,
-                                       float bCur, boolean aMain, GraphWritePath aPath) {
+                                       float bCur, boolean aMain, GraphWritePath aPath, float aOrig) {
         float damage = readingBefore - writeValue;
         float bNew = Math.max(0.0F, bCur - damage);
         float aNew = writeValue - bNew;
-        // A 写前值（在任何写入之前取，异常路径也用它还原；写回同值无害）
-        float aCur = aMain ? HealthUtil.getHealthDirect(target)
-            : readOrZero(HealthUtil.readGraphPathValue(target, aPath));
+        // A 的写前原值由调用方传入（审查修 F-04：此处原先读取的是锚点写后的 writeValue，不是写前值）
         GraphWritePath bPath = null;
         boolean wroteB = false;
         try {
             bPath = writeSecondary(target, bCur, bNew);
             if (bPath == null) {
-                // 复查澄清：writeSecondary 内部各候选"写→验证失败即自行还原"，返回 null 即 B 未落地
-                DebugLog.probe("[多存储] 第二分量未找到（B_cur={}），回落既有梯", bCur);
+                // writeSecondary 返回 null 保证 B 未落地（命中但不可接管/验证失败的候选已自行还原）；
+                // 调用方的 A 锚点写已落地——还原写前 A，否则 D < B 时合成读数反升（治疗）
+                restoreA(target, aMain, aPath, aOrig);
+                DebugLog.probe("[多存储] 第二分量未找到（B_cur={}），已撤销锚点写回落既有梯", bCur);
                 return false;
             }
             wroteB = true;
@@ -282,16 +322,17 @@ public final class MultiStoreWriter {
             if (aMain) {
                 HealthUtil.setHealthDirect(target, aNew);
             } else if (!HealthUtil.writeGraphPath(target, aPath, aNew)) {
-                // 复查修 P3：B 已写为 bNew、A 写失败 → 只回滚 B（A 未改动）
+                // B 已写为 bNew、A 写失败（A 仍是调用方锚点写后的 writeValue）→ 回滚 B 并还原 A 写前值
                 try {
                     HealthUtil.writeGraphPath(target, bPath, bCur);
                 } catch (Exception ignored) {
                 }
+                restoreA(target, aMain, aPath, aOrig);
                 return false;
             }
             MultiStorePath path = new MultiStorePath(aMain, aPath, bPath);
             if (!verifyFinal(target, writeValue, path)) {
-                restoreBoth(target, aMain, aPath, aCur, bPath, bCur);
+                restoreBoth(target, aMain, aPath, aOrig, bPath, bCur);
                 return false;
             }
             PATHS.put(target, path);
@@ -301,14 +342,25 @@ public final class MultiStoreWriter {
                 aMain ? "主槽" : "图通路", bPath.field().getName(), aNew, bNew, writeValue);
             return true;
         } catch (Exception e) {
-            // 复查修 P2（异常路径回滚）：原实现无 try/catch，异常沿 probeFresh → executeInner →
-            // execute 上抛（由 execute 顶层 catch 兜住退 raw），但已落地的 A/B 无人还原。
-            // 仅当"确实写过 B"才回滚——否则 bPath 可能为 null，且 aCur/bCur 的"写前值"语义
-            // 在写入未发生时虽然仍成立，但无谓回滚会多写一次（同值，无害）而掩盖真实未写状态
-            if (wroteB) {
-                restoreBoth(target, aMain, aPath, aCur, bPath, bCur);
+            // 异常路径回滚：写过 B 则 A+B 一起还原；否则只还原 A（锚点写已在调用前落地）
+            if (wroteB && bPath != null) {
+                restoreBoth(target, aMain, aPath, aOrig, bPath, bCur);
+            } else {
+                restoreA(target, aMain, aPath, aOrig);
             }
             return false;
+        }
+    }
+
+    /** 只还原分量 A（aMain=true 走主槽直写；否则图通路；aPath 为空/异常静默）。 */
+    private static void restoreA(LivingEntity target, boolean aMain, GraphWritePath aPath, float aValue) {
+        try {
+            if (aMain) {
+                HealthUtil.setHealthDirect(target, aValue);
+            } else if (aPath != null) {
+                HealthUtil.writeGraphPath(target, aPath, aValue);
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -347,22 +399,39 @@ public final class MultiStoreWriter {
                 }
             }
         }
-        // ② 对象图插针（值闸参照 override：找"值 ≈ bCur"的 float 字段；内部命中写 bNew 并缓存通路）
+        // ② 对象图插针（值闸参照 override：找"值 ≈ bCur"的 float 字段；内部命中写 bNew）
+        // 审查修 v1.4.9.11（P2-10 / HLT-08）：命中字段+完整路径+写前原值由 HealthUtil 的
+        // GraphFieldHit 临时快照直接交给本方法（不再依赖 CAP_WRITE_CACHE 取 B——实体 key 路径
+        // 命中不入缓存）。可接管（正向值语义：普通 float 或位打包正向——GraphWritePath 携带
+        // bitPacked/scale，read/writeGraphPath 按位型与倍率换算）则用临时弱引用通路；反向等
+        // 不可接管形态立即按快照还原 B 的写入再按"未写入"返回 null。
         if (HealthUtil.probeGraphFull(target, bNew, false, bCur)) {
-            GraphWritePath bPath = HealthUtil.getCachedGraphPath(target);
-            HealthUtil.dropCachedWritePath(target); // B 通路从单分量缓存摘出，归 MultiStorePath 管
-            if (bPath != null) {
-                // 复查修 P2#4：实体 key 路径命中时不入缓存（HealthUtil P3#4 防泄漏），
-                // getCachedGraphPath 可能返回更早的陈旧条目——校验通路现值确为刚写入的
-                // bNew 才接管；失败放回 null 回落既有梯（bNew 残留在真命中字段，读数已降
-                // 方向无害），不用陈旧路径写还原值（会把无关字段改写成 bCur）
-                Float cur = HealthUtil.readGraphPathValue(target, bPath);
-                if (cur != null && !bPath.reverse()
-                    && Math.abs(cur - bNew) <= ProbeScales.driftTolerance(
+            HealthUtil.GraphFieldHit hit = HealthUtil.takeLastGraphHit();
+            if (hit != null) {
+                HealthUtil.dropCachedWritePath(target); // B（或 A 旧）单分量缓存摘出，归 MultiStorePath 管
+                if (hit.isForwardValue()) {
+                    GraphWritePath bPath = hit.asGraphWritePath();
+                    if (bPath != null) return bPath;
+                }
+                // 反向等不可接管形态：B 已经写成 bNew，必须还原命中前原值——
+                // 不能把"无缓存路径"当"未写入"把 B 残留留给后续 raw 叠加
+                boolean restored = hit.rollback(target);
+                DebugLog.probe("[多存储] 第二分量命中 {}（{}）无法以 GraphWritePath 接管，{}",
+                    hit.describe(), bCur + "→" + bNew, restored ? "已还原写入回落既有梯" : "还原失败");
+                return null;
+            }
+            // 防御回退（正常命中必伴随 GraphFieldHit）：只信"现值确为刚写入的 bNew"的缓存通路，
+            // 不用可能指向分量 A 的陈旧缓存；无法验证时按未写入返回
+            GraphWritePath cached = HealthUtil.getCachedGraphPath(target);
+            HealthUtil.dropCachedWritePath(target);
+            if (cached != null && !cached.reverse()) {
+                Float cur = HealthUtil.readGraphPathValue(target, cached);
+                if (cur != null && Math.abs(cur - bNew) <= ProbeScales.driftTolerance(
                         ProbeScales.epsilon(Math.max(bNew, 1.0F)))) {
-                    return bPath;
+                    return cached;
                 }
             }
+            DebugLog.probe("[多存储] 对象图命中但无命中快照/缓存不可验证，回落既有梯");
         }
         return null;
     }

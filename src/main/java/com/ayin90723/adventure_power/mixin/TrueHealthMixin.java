@@ -56,6 +56,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * getHealth 是极高频调用（战斗/UI/属性计算每 tick 多次），本 Mixin 各注入点
  * 将原"isAdventurer + isFullyUnlocked + getAdventureProgress"三次 Capability 查询
  * 合并为单次查询，避免高频 map 查找开销。
+ * <p>
+ * <b>免死/存活门禁口径（v1.4.9.11 审查修 P2-22/DEF-07）</b>：所有以备份为据的免死、
+ * 存活、防移除门禁统一为 {@code backup > 0.0F && Float.isFinite(backup)}。NaN/±Inf
+ * 备份属外部污染，不得当作有效保护（+Inf 会骗过 {@code > 0}，随后回血写入被数据层
+ * special-float 拦截否决，死亡被取消却停在 0 血）；污染由读取层/tick 自检从 DataItem 重建。
  *
  * @see RejectHealthManipMixin setHealth 方法级拦截（外部直调）
  * @see DeathDefyMixin 死亡抗拒
@@ -308,7 +313,8 @@ public abstract class TrueHealthMixin {
         IAdventureProgress progress = gatedProgress(self);
         if (progress == null) return;
         float backup = progress.getBackupHealth();
-        if (backup > 0.0F) {
+        // 审查修 P2-22/DEF-07：+Inf 备份不算有效保护（非有限=污染，由读取层重建）
+        if (backup > 0.0F && Float.isFinite(backup)) {
             // 备份表明玩家应存活，无视一切外部 isDead 标记
             cir.setReturnValue(false);
         }
@@ -335,7 +341,8 @@ public abstract class TrueHealthMixin {
         LivingEntity self = (LivingEntity) (Object) this;
         IAdventureProgress progress = gatedProgress(self);
         if (progress == null) return;
-        if (progress.getBackupHealth() > 0.0F) {
+        float backup = progress.getBackupHealth();
+        if (backup > 0.0F && Float.isFinite(backup)) {
             cir.setReturnValue(true);
         }
     }
@@ -399,10 +406,11 @@ public abstract class TrueHealthMixin {
         }
         IAdventureProgress progress = gatedProgress(self);
         if (progress == null) return;
-        if (progress.getBackupHealth() > 0.0F) {
+        float backup = progress.getBackupHealth();
+        if (backup > 0.0F && Float.isFinite(backup)) {
             if (debugLog()) {
                 DebugLog.trueHealth("[MME-TrueHealth] 拦截实体移除！" +
-                    " reason=" + reason + " backup=" + progress.getBackupHealth() + " -> cancel");
+                    " reason=" + reason + " backup=" + backup + " -> cancel");
             }
             // 审查修 P3#3：cancel 触发的合成提前 return 会跳过 RejectHealthManipMixin 同注入
             // 点的 ATTR_OWNER 清理（HEAD 注入后应用者插入在前、先执行，cancel 即跳过其后
@@ -443,7 +451,7 @@ public abstract class TrueHealthMixin {
         IAdventureProgress progress = gatedProgress(self);
         if (progress == null) return;
         float backup = progress.getBackupHealth();
-        if (backup > 0.0F) {
+        if (backup > 0.0F && Float.isFinite(backup)) {
             if (debugLog()) {
                 DebugLog.trueHealth("[MME-TrueHealth] 拦截外部 die() 调用！" +
                     " backup=" + backup + " -> cancel");
@@ -466,10 +474,11 @@ public abstract class TrueHealthMixin {
         LivingEntity self = (LivingEntity) (Object) this;
         IAdventureProgress progress = gatedProgress(self);
         if (progress == null) return;
-        if (progress.getBackupHealth() > 0.0F) {
+        float backup = progress.getBackupHealth();
+        if (backup > 0.0F && Float.isFinite(backup)) {
             if (debugLog()) {
                 DebugLog.trueHealth("[MME-TrueHealth] 拦截外部 kill() 调用！" +
-                    " backup=" + progress.getBackupHealth() + " -> cancel");
+                    " backup=" + backup + " -> cancel");
             }
             ci.cancel();
         }
@@ -583,7 +592,7 @@ public abstract class TrueHealthMixin {
         //       §原 #1(e) 对 DeathDefyMixin.onTickTailClamp 末尾 setHealthDirect 的结论）。
         //   结论：本点与其重生门禁消费者（PlayerListRespawnGateMixin / TrueHealthServerPlayerMixin）
         //   构成自洽闭环，已评估、不动代码。
-        if (player.isDeadOrDying() && backup > 0.0F) {
+        if (player.isDeadOrDying() && backup > 0.0F && Float.isFinite(backup)) {
             if (debugLog()) {
                 DebugLog.trueHealth("[MME-TrueHealth] 存活性自检：isDeadOrDying=true！" +
                     " backup=" + backup + " -> clearRemovedFlag + 血量恢复");

@@ -21,8 +21,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 无任何 invokespecial 到 LivingEntity.die）。因此 {@link TrueHealthMixin} 注入
  * {@code LivingEntity.die (m_6667_)} 的 onDie 对服务端玩家<b>永不触发</b>（虚拟分派
  * 直达覆写版）——玩家侧 die() 拦截实际只有事件层（LivingDeathEvent HIGH cancel）单点。
- * 本 Mixin 在覆写层补防：backup &gt; 0 时直接 cancel，阻止死亡包/掉落/死亡画面副作用，
- * 与 {@code TrueHealthMixin#onDie} 门禁完全一致。</p>
+ * 本 Mixin 在覆写层补防：backup 为正有限值（{@code backup > 0 && Float.isFinite(backup)}）
+ * 时直接 cancel，阻止死亡包/掉落/死亡画面副作用，与 {@code TrueHealthMixin#onDie} 门禁完全
+ * 一致；NaN/±Inf 备份属外部污染，不当作有效保护（审查修 P2-22/DEF-07）。</p>
  *
  * <p>被本层拦截后 LivingDeathEvent 不会 post（die 方法体未执行），与事件层 cancel
  * 语义等价（事件层 cancel 后 ServerPlayer.die 同样直接 return），双保险无冲突。</p>
@@ -55,7 +56,8 @@ public abstract class TrueHealthServerPlayerMixin {
 
     /**
      * 拦截 {@code ServerPlayer.die(DamageSource)} (SRG {@code m_6667_}) 覆写层：
-     * 备份血量 &gt; 0 → cancel 整个死亡流程（死亡包/死亡广播/掉落物/经验损失全部不发生）。
+     * 备份血量为正有限值（{@code backup > 0 && Float.isFinite(backup)}）→ cancel 整个死亡流程
+     * （死亡包/死亡广播/掉落物/经验损失全部不发生）。
      * 备份归零（真死）时放行原版死亡流程。
      */
     @Inject(method = "m_6667_", at = @At("HEAD"), cancellable = true)
@@ -63,10 +65,14 @@ public abstract class TrueHealthServerPlayerMixin {
         ServerPlayer self = (ServerPlayer) (Object) this;
         IAdventureProgress progress = gatedProgress(self);
         if (progress == null) return;
-        if (progress.getBackupHealth() > 0.0F) {
+        float backup = progress.getBackupHealth();
+        // 审查修 P2-22/DEF-07：免死门禁统一「正数且有限」——NaN/+Inf 备份按污染处理，
+        // 不得 cancel 死亡（随后的回血写入会被数据层 special-float 检查否决，死亡结算
+        // 被吞而血量停在 0）；污染交由读取层/tick 自检从 DataItem 重建。
+        if (backup > 0.0F && Float.isFinite(backup)) {
             if (debugLog()) {
                 DebugLog.trueHealth("[MME-TrueHealth] 拦截 ServerPlayer.die() 覆写层！" +
-                    " backup=" + progress.getBackupHealth() + " -> cancel");
+                    " backup=" + backup + " -> cancel");
             }
             ci.cancel();
         }

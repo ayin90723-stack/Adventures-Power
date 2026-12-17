@@ -2,13 +2,16 @@ package com.ayin90723.adventure_power.util.probe.gate;
 
 import com.ayin90723.adventure_power.util.DebugLog;
 import net.minecraft.world.entity.LivingEntity;
+import org.objectweb.asm.Type;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -18,6 +21,7 @@ import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -36,6 +40,12 @@ import java.util.concurrent.ConcurrentHashMap;
  * 方法名与运行时反射同口径——SRG 环境双方都是 SRG 名），ASM tree 只读分析覆写方法体的
  * 一跳消费：字段读（GETFIELD/GETSTATIC）、同步槽读（GETSTATIC EntityDataAccessor）、
  * this 委托调用（ALOAD_0 + INVOKEVIRTUAL，最多 2 层）、静态击杀调用（KILL_TOOL 发现）。
+ * 候选按来源分流：{@code candidates} 保留全部监视覆写读到的字段/槽（供 DeathFinalizer 的
+ * deathSequence/killTool 分类沿用既有语义），{@code execCandidates} 只保留
+ * isAlive/isDeadOrDying/die 覆写（含其 this 委托）读到的“死亡门”字段/槽——
+ * hurt/kill/remove 覆写里的普通数据字段不得进入 GateOracle 写候选。
+ * KILL_TOOL 实参按调用点操作数栈逐参数对齐还原（非常量/表达式位记 null，由 GateOracle
+ * 签名闸弃用），失配即放弃候选。
  * <b>阶段三</b>：消费候选按字节码结构分类——布尔（Z desc / 槽值运行时定型）= GATE_PERMIT、
  * 数值与常量比较（IFxx）= GATE_PROGRESS、float 比零（isDeadOrDying 型）= 派生血。
  * 名字启发只做排序不做定论（全混淆目标结构候选兜底）。
@@ -106,15 +116,19 @@ public final class GateAnalyzer {
         final boolean staticField;
         /** PROGRESS：isAlive/isDeadOrDying 与该常量比较（阈值）；探针翻转用。PERMIT 为 null。 */
         final Float compareConst;
+        /** 是否来自 isAlive/isDeadOrDying/die 覆写（含其 this 委托）——只有这类“死亡门”
+         * 字段/槽进入 {@link GatePlan#execCandidates}，供 deathSequence 触发与 EXEC_COMBO 试探。 */
+        final boolean deathGateOrigin;
 
         StateCandidate(CandidateKind kind, String owner, String name, String desc,
-                       boolean staticField, Float compareConst) {
+                       boolean staticField, Float compareConst, boolean deathGateOrigin) {
             this.kind = kind;
             this.owner = owner;
             this.name = name;
             this.desc = desc;
             this.staticField = staticField;
             this.compareConst = compareConst;
+            this.deathGateOrigin = deathGateOrigin;
         }
 
         @Override public String toString() {
@@ -122,24 +136,33 @@ public final class GateAnalyzer {
         }
     }
 
-    /** KILL_TOOL 候选：覆写方法体内的静态击杀调用 + 调用点常量实参回放记录。 */
+    /** KILL_TOOL 候选：覆写方法体内的静态击杀调用 + 调用点逐参数实参回放记录。 */
     static final class KillToolCandidate {
         /** 静态方法声明类 JVM 名。 */
         final String owner;
         final String name;
         final String desc;
-        /** 调用点紧邻常量装载序列（ICONST/LDC，按栈序）——回放照搬（如 killEntity(target, true) 的 true）。 */
+        /**
+         * 调用点逐参数列对齐的常量实参（长度 == 参数个数，按描述符参数序）：
+         * 能由操作数栈静态确定者为对应常量值；Entity/UUID 位或非常量表达式/分支汇合/
+         * 局部变量装载位为 null（前者由运行时以 target/target.uuid 填充，后者使签名闸弃用）。
+         */
         final List<Object> constArgs;
+        /** 名字含 despawn/remove——只移除不去发正规死亡链的语义降级候选：仍计入
+         * GatePlan 的自杀能力分类（沿用既有 DeathFinalizer 语义），但 GateOracle 绝不调用。 */
+        final boolean removalLike;
 
-        KillToolCandidate(String owner, String name, String desc, List<Object> constArgs) {
+        KillToolCandidate(String owner, String name, String desc, List<Object> constArgs, boolean removalLike) {
             this.owner = owner;
             this.name = name;
             this.desc = desc;
             this.constArgs = constArgs;
+            this.removalLike = removalLike;
         }
 
         @Override public String toString() {
-            return owner.substring(owner.lastIndexOf('/') + 1) + "#" + name + constArgs;
+            return owner.substring(owner.lastIndexOf('/') + 1) + "#" + name + constArgs
+                + (removalLike ? "[remove/despawn降级]" : "");
         }
     }
 
@@ -155,6 +178,9 @@ public final class GateAnalyzer {
     public static final class GatePlan {
         final List<Overrider> overrides;
         final List<StateCandidate> candidates;
+        /** 可进入 GateOracle deathSequence 触发/EXEC_COMBO 的死亡门候选（candidates 的子集：
+         * 仅来自 isAlive/isDeadOrDying/die 覆写及其 this 委托）。 */
+        final List<StateCandidate> execCandidates;
         final List<KillToolCandidate> killTools;
         /**
          * die 覆写链全部含 INVOKESPECIAL 父类 die 调用（v1.4.6 细化）：演出型良性覆写
@@ -173,15 +199,22 @@ public final class GateAnalyzer {
         /** 首杀升级梯裁决产物（GateOracle 写入；验证失败时作废置 null 走完整梯）。 */
         volatile Object resolved;
 
-        GatePlan(List<Overrider> overrides, List<StateCandidate> candidates,
+        GatePlan(List<Overrider> overrides, List<StateCandidate> candidates, List<StateCandidate> execCandidates,
                  List<KillToolCandidate> killTools, boolean dieCallsSuper, boolean dieSelfContained) {
             this.overrides = overrides;
             this.candidates = candidates;
+            this.execCandidates = execCandidates;
             this.killTools = killTools;
             this.dieCallsSuper = dieCallsSuper;
             this.dieSelfContained = dieSelfContained;
         }
 
+        /**
+         * 历史分类辅助：原始候选与击杀工具均为空（供外部沿用）。
+         * <b>GateOracle 不再用本方法决定适用性</b>——现行入口条件 = execCandidates 非空
+         * || 非降级击杀工具非空 || 死亡钥匙可用（否则纯 liveness-codec 类会被本方法在
+         * DEATH_KEY 尝试前挡回 NOT_APPLICABLE，审查修 F-26/GATE-06）。
+         */
         public boolean isEmpty() {
             return candidates.isEmpty() && killTools.isEmpty();
         }
@@ -210,7 +243,24 @@ public final class GateAnalyzer {
          * （其 isDeadOrDying 可能按演出阶段/无敌相返回 true，不能单独作为"已致死"依据）。
          */
         public boolean isSelfKillCapable() {
-            return hasDeathSequenceGate() || !killTools.isEmpty();
+            return hasDeathSequenceGate() || hasKillSemanticTool(killTools);
+        }
+
+        /**
+         * 击杀工具名是否具备“正规死亡/击杀”语义（v1.4.9.11 二次审验 AUDx-03）：
+         * removalLike 为宽匹配（含 remove/despawn 子串），removeModifier/removeEffect 类
+         * 普通清理方法会误入 killTools。仅当名字含 kill/death/despawn、精确等于 remove、
+         * 或以 die 结尾时，才计入自杀能力/死亡拦截豁免；其余降级项仅保留在 GatePlan 供诊断。
+         */
+        private static boolean hasKillSemanticTool(List<KillToolCandidate> tools) {
+            for (KillToolCandidate kt : tools) {
+                String n = kt.name.toLowerCase(java.util.Locale.ROOT);
+                if (n.contains("kill") || n.contains("death") || n.contains("despawn")
+                    || n.equals("remove") || n.endsWith("die")) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /**
@@ -242,7 +292,7 @@ public final class GateAnalyzer {
          * 字节码读不到按拦截处理（保守，零退化）。
          */
         public boolean hasDeathInterception() {
-            boolean selfKillCapable = hasDeathSequenceGate() || !killTools.isEmpty();
+            boolean selfKillCapable = hasDeathSequenceGate() || hasKillSemanticTool(killTools);
             for (Overrider ov : overrides) {
                 MethodKind k = ov.kind();
                 if (k == MethodKind.DIE) {
@@ -295,7 +345,7 @@ public final class GateAnalyzer {
         if (overrides.isEmpty()) {
             DebugLog.probe("[GateOracle] {} 类链无 liveness 覆写（isAlive/isDeadOrDying/die/kill/remove/hurt），不适用",
                 cls.getSimpleName());
-            return new GatePlan(List.of(), List.of(), List.of(), false, false);
+            return new GatePlan(List.of(), List.of(), List.of(), List.of(), false, false);
         }
         // 阶段二+三：对每个覆写方法跑 ASM 一跳消费分析
         List<StateCandidate> candidates = new ArrayList<>();
@@ -305,10 +355,15 @@ public final class GateAnalyzer {
         }
         // 名字启发仅排序：alive/permit/flag/gate 词根的许可候选优先（非混淆目标受益，混淆目标退化结构序）
         candidates.sort((a, b) -> Integer.compare(nameScore(b), nameScore(a)));
+        List<StateCandidate> execCandidates = new ArrayList<>();
+        for (StateCandidate c : candidates) {
+            if (c.deathGateOrigin) execCandidates.add(c);
+        }
         boolean dieSelfContained = simulateDieSelfContained(dieChain);
         DebugLog.probe("[GateOracle] {} 分析：覆写={} 候选={} killTool={} die调super={} die自足={}",
             cls.getSimpleName(), overrides.size(), candidates, killTools, dieCallsSuper, dieSelfContained);
-        return new GatePlan(List.copyOf(overrides), List.copyOf(candidates), List.copyOf(killTools),
+        return new GatePlan(List.copyOf(overrides), List.copyOf(candidates), List.copyOf(execCandidates),
+            List.copyOf(killTools),
             dieCallsSuper, dieSelfContained);
     }
 
@@ -509,7 +564,7 @@ public final class GateAnalyzer {
      * {@code indexOf('/')}，把 "com/example/Boss" 剥成 "com"（hidden 与普通类双双失配：
      * BFS owner 比较全灭、codec 字段闸形同虚设）。新增 owner/类链比较点一律复用本方法，
      * 勿再复制剥离表达式；readClassNode 的类路径读取同口径（dotted 名剥离）。 */
-    private static String jvmNameStripHidden(Class<?> c) {
+    static String jvmNameStripHidden(Class<?> c) {
         String dotted = c.getName();
         int slash = dotted.indexOf('/');
         if (slash > 0) {
@@ -570,7 +625,11 @@ public final class GateAnalyzer {
         Class<?> declaring = ov.declaring() != null ? ov.declaring() : targetClass;
         MethodNode mn = findMethodNode(declaring, ov.name(), ov.desc());
         if (mn == null) return;
-        scanInstructions(declaring, mn, candidates, killTools, depth);
+        // 只有 liveness 判定与 die 覆写里的字段/槽算“死亡门”候选（含其 this 委托）；
+        // hurt/kill/remove 覆写仍参与 KILL_TOOL 发现，但读到的普通数据字段不进入 GateOracle 写候选。
+        boolean deathGateOrigin = ov.kind() == MethodKind.IS_ALIVE
+            || ov.kind() == MethodKind.IS_DEAD_OR_DYING || ov.kind() == MethodKind.DIE;
+        scanInstructions(declaring, mn, candidates, killTools, depth, deathGateOrigin);
     }
 
     /** 读类字节码并定位方法（transform 前原始字节——下界语义见类注释）。 */
@@ -627,20 +686,30 @@ public final class GateAnalyzer {
      *   <li>数值读 + 常量压栈 + IFxx 比较跳转 → PROGRESS 的 compareConst 提取</li>
      *   <li>float 读 + FCONST_0 + FCMP → 派生血（isDeadOrDying 委托 float 比 0）</li>
      *   <li>ALOAD_0 + INVOKEVIRTUAL this 委托 → 委托方法再分析（≤2 层）</li>
-     *   <li>INVOKESTATIC + kill 语义名 + 非 MC owner → KILL_TOOL 候选 + 常量实参回放</li>
+     *   <li>INVOKESTATIC + kill 语义名 + 非 MC owner → KILL_TOOL 候选 + 调用点逐参数实参恢复</li>
      * </ul>
-     * 实现为"最近压栈槽"线性追踪：lastFieldRead/lastConst 槽随压栈指令更新、随消费指令读取。
+     * 字段候选为"最近压栈槽"线性追踪（lastField/lastConst 随压栈指令更新、随消费指令读取）。
+     * KILL_TOOL 实参用同一线性循环维护的符号操作数栈恢复：只在当前基本块内追踪常量装载与
+     * 加载指令，分支/Label/控制流/复杂指令清栈——调用点顶部按描述符参数个数逐个弹位，
+     * 与参数序对齐（多位同型参数各取自己的位置；被清掉的表达式位记 null 由 GateOracle 弃用）。
      */
     private static void scanInstructions(Class<?> targetClass, MethodNode mn,
                                          List<StateCandidate> candidates, List<KillToolCandidate> killTools,
-                                         int depth) {
+                                         int depth, boolean deathGateOrigin) {
         // 最近字段读 / 最近常量（供 IFxx 比较与 FCMP 模式匹配）
         FieldInsnNode lastField = null;
         Object lastConst = null;
-        // KILL_TOOL 调用点常量收集（ICONST/LDC 栈序）
-        List<Object> pendingConsts = new ArrayList<>();
+        // 符号操作数栈（只追踪栈顶一段；null = 未知/不可回放，不以 null 作为合法常量）
+        List<Object> stack = new ArrayList<>();
         boolean lastWasAload0 = false;
         for (AbstractInsnNode insn : mn.instructions) {
+            if (insn instanceof LabelNode) {
+                // 分支汇合/异常边界：操作数栈内容不再可线性确定
+                stack.clear();
+                lastWasAload0 = false;
+                continue;
+            }
+            if (insn.getOpcode() == -1) continue; // LineNumber/Frame 伪指令
             if (insn instanceof FieldInsnNode f) {
                 if (f.getOpcode() == org.objectweb.asm.Opcodes.GETFIELD
                     || f.getOpcode() == org.objectweb.asm.Opcodes.GETSTATIC) {
@@ -649,46 +718,74 @@ public final class GateAnalyzer {
                     if (f.getOpcode() == org.objectweb.asm.Opcodes.GETSTATIC
                         && f.desc.equals("Lnet/minecraft/network/syncher/EntityDataAccessor;")) {
                         addCandidate(candidates, new StateCandidate(
-                            CandidateKind.PERMIT_DATA_ITEM, f.owner, f.name, f.desc, true, null));
+                            CandidateKind.PERMIT_DATA_ITEM, f.owner, f.name, f.desc, true, null, deathGateOrigin));
                     } else {
-                        classifyFieldRead(candidates, f);
+                        classifyFieldRead(candidates, f, deathGateOrigin);
                     }
                 }
+                stack.clear(); // 字段指令消费 receiver/写入值并产生结果，栈形态不再线性可确定
                 lastWasAload0 = false;
             } else if (insn instanceof LdcInsnNode ldc) {
                 lastConst = ldc.cst instanceof Number || ldc.cst instanceof Boolean || ldc.cst instanceof String
                     ? ldc.cst : null;
-                if (lastConst != null) pendingConsts.add(lastConst);
+                stack.add(lastConst);
                 lastWasAload0 = false;
             } else if (insn instanceof IntInsnNode node
                 && (node.getOpcode() == org.objectweb.asm.Opcodes.BIPUSH
                     || node.getOpcode() == org.objectweb.asm.Opcodes.SIPUSH)) {
                 lastConst = node.operand;
-                pendingConsts.add(lastConst);
+                stack.add(lastConst);
+                lastWasAload0 = false;
+            } else if (insn instanceof IntInsnNode) {
+                stack.clear();
                 lastWasAload0 = false;
             } else if (insn instanceof InsnNode n) {
                 int op = n.getOpcode();
                 if (op >= org.objectweb.asm.Opcodes.ICONST_M1 && op <= org.objectweb.asm.Opcodes.ICONST_5) {
                     lastConst = op - org.objectweb.asm.Opcodes.ICONST_0;
-                    pendingConsts.add(lastConst);
+                    stack.add(lastConst);
+                } else if (op == org.objectweb.asm.Opcodes.LCONST_0 || op == org.objectweb.asm.Opcodes.LCONST_1) {
+                    lastConst = (long) (op - org.objectweb.asm.Opcodes.LCONST_0);
+                    stack.add(lastConst);
                 } else if (op == org.objectweb.asm.Opcodes.FCONST_0
                     || op == org.objectweb.asm.Opcodes.FCONST_1
                     || op == org.objectweb.asm.Opcodes.FCONST_2) {
                     lastConst = (float) (op - org.objectweb.asm.Opcodes.FCONST_0);
-                    pendingConsts.add(lastConst);
+                    stack.add(lastConst);
+                } else if (op == org.objectweb.asm.Opcodes.DCONST_0 || op == org.objectweb.asm.Opcodes.DCONST_1) {
+                    lastConst = (double) (op - org.objectweb.asm.Opcodes.DCONST_0);
+                    stack.add(lastConst);
+                } else if (op == org.objectweb.asm.Opcodes.ACONST_NULL) {
+                    stack.add(null);
+                } else if (op == org.objectweb.asm.Opcodes.NOP) {
+                    // 无栈效应
                 } else if (op == org.objectweb.asm.Opcodes.FCMPG || op == org.objectweb.asm.Opcodes.FCMPL) {
                     // float 比较：前序 = 字段读 + FCONST_0 → 派生血（isDeadOrDying 型委托 float 比 0）
                     if (lastField != null && Float.valueOf(0.0F).equals(asFloat(lastConst))
                         && lastField.desc.startsWith("F")) {
                         addCandidate(candidates, new StateCandidate(
                             CandidateKind.DERIVED_BLOOD_FIELD, lastField.owner, lastField.name,
-                            lastField.desc, lastField.getOpcode() == org.objectweb.asm.Opcodes.GETSTATIC, null));
+                            lastField.desc, lastField.getOpcode() == org.objectweb.asm.Opcodes.GETSTATIC, null,
+                            deathGateOrigin));
                     }
+                    stack.clear();
+                } else {
+                    // 算术/DUP/POP/转换等：不尝试精确建模，清栈保守拒绝表达式实参
+                    stack.clear();
                 }
                 lastWasAload0 = false;
-            } else if (insn instanceof VarInsnNode v && v.getOpcode() == org.objectweb.asm.Opcodes.ALOAD) {
-                lastWasAload0 = v.var == 0;
-                if (!lastWasAload0) pendingConsts.clear();
+            } else if (insn instanceof VarInsnNode v) {
+                int op = v.getOpcode();
+                if (op == org.objectweb.asm.Opcodes.ALOAD || op == org.objectweb.asm.Opcodes.ILOAD
+                    || op == org.objectweb.asm.Opcodes.LLOAD || op == org.objectweb.asm.Opcodes.FLOAD
+                    || op == org.objectweb.asm.Opcodes.DLOAD) {
+                    lastWasAload0 = op == org.objectweb.asm.Opcodes.ALOAD && v.var == 0;
+                    stack.add(null); // 局部变量装载：值不在调用点常量可回放范围（除非运行时忽略的 Entity/UUID 位）
+                } else {
+                    // 写回局部变量/ret：之后从局部装载的值不可由栈顶常量确定
+                    stack.clear();
+                    lastWasAload0 = false;
+                }
             } else if (insn instanceof JumpInsnNode j) {
                 // 数值与常量比较（IFGE/IFGT/IFLT/IFLE 单操作数形式：栈顶常量 vs 已存数值的典型编译产物）
                 int op = j.getOpcode();
@@ -698,21 +795,38 @@ public final class GateAnalyzer {
                     if (c != null) {
                         addCandidate(candidates, new StateCandidate(
                             CandidateKind.PROGRESS_FIELD, lastField.owner, lastField.name, lastField.desc,
-                            lastField.getOpcode() == org.objectweb.asm.Opcodes.GETSTATIC, c));
+                            lastField.getOpcode() == org.objectweb.asm.Opcodes.GETSTATIC, c, deathGateOrigin));
                     }
                 }
+                stack.clear(); // 控制流边界
                 lastWasAload0 = false;
             } else if (insn instanceof MethodInsnNode mi) {
                 int op = mi.getOpcode();
                 if (op == org.objectweb.asm.Opcodes.INVOKESTATIC) {
-                    // KILL_TOOL 发现：kill/despawn/death 语义名 + 非 net.minecraft owner（命名仅排序，
-                    // 严格裁决在 GateOracle 运行时签名闸 + 双条件验证）
+                    // KILL_TOOL 发现：kill/death/die 语义名 + 非 net.minecraft owner；
+                    // despawn/remove 命名收集为降级候选（removalLike=true）——仍参与 GatePlan
+                    // 的自杀能力分类，但 GateOracle 不调用（纯移除不是正规死亡）。
                     String lower = mi.name.toLowerCase();
-                    boolean killish = lower.contains("kill") || lower.contains("despawn")
-                        || lower.contains("death") || lower.equals("remove") || lower.endsWith("die");
-                    if (killish && !mi.owner.startsWith("net/minecraft") && !mi.owner.startsWith("java/")) {
-                        killTools.add(new KillToolCandidate(mi.owner, mi.name, mi.desc,
-                            new ArrayList<>(pendingConsts)));
+                    boolean removalLike = lower.contains("despawn") || lower.contains("remove");
+                    boolean killish = lower.contains("kill") || lower.contains("death") || lower.endsWith("die");
+                    if ((killish || removalLike) && !mi.owner.startsWith("net/minecraft")
+                        && !mi.owner.startsWith("java/")) {
+                        int argCount = Type.getArgumentTypes(mi.desc).length;
+                        List<Object> slotArgs = new ArrayList<>(java.util.Collections.nCopies(argCount, null));
+                        // JVM 调用前操作数栈自顶向下是最后一个参数→第一个参数；逐位弹出后
+                        // 放回参数序（slotArgs[i] 对应第 i 个参数）。缺失位保持 null。
+                        for (int i = argCount - 1; i >= 0; i--) {
+                            slotArgs.set(i, stack.isEmpty() ? null : stack.remove(stack.size() - 1));
+                        }
+                        // AUDx-01：slotArgs 允许 null 占位（Entity/UUID 位、非常量表达式），
+                        // List.copyOf 对 null 元素必抛 NPE——必须用可容纳 null 的不可变视图。
+                        try {
+                            killTools.add(new KillToolCandidate(mi.owner, mi.name, mi.desc,
+                                Collections.unmodifiableList(new ArrayList<>(slotArgs)), removalLike));
+                        } catch (RuntimeException e) {
+                            // 候选采集失败只丢失该工具条目，不得打断整类分析
+                            DebugLog.probe("[GateOracle] KILL_TOOL 候选采集跳过 {}#{}: {}", mi.owner, mi.name, e.toString());
+                        }
                     }
                 } else if (op == org.objectweb.asm.Opcodes.INVOKEVIRTUAL && lastWasAload0
                     && !mi.owner.startsWith("net/minecraft")) {
@@ -720,11 +834,17 @@ public final class GateAnalyzer {
                     // 审查修 P3#5：get/is 前缀 getter 也跟进——INVOKEVIRTUAL 返回值消费不暴露
                     // getter 内部的字段读（isDeathSequenceActive() 型封装漏检即此形态），
                     // 深度限制 + 候选去重兜底噪声，GateOracle 侧探针验证不过零退化
-                    analyzeDelegate(targetClass, mi, candidates, killTools, depth);
+                    analyzeDelegate(targetClass, mi, candidates, killTools, depth, deathGateOrigin);
                 }
-                pendingConsts.clear();
+                stack.clear(); // 方法调用消费参数并可能压入返回值：不追踪返回值来源
                 lastField = null;
                 lastConst = null;
+                lastWasAload0 = false;
+            } else if (insn instanceof IincInsnNode) {
+                // 只改局部变量，无操作数栈效应
+            } else {
+                // TypeInsnNode/Switch/InvokeDynamic/MultiANewArray 等：清栈保守处理
+                stack.clear();
                 lastWasAload0 = false;
             }
         }
@@ -737,13 +857,13 @@ public final class GateAnalyzer {
      *  捕获，会打断击杀 tick）。 */
     private static void analyzeDelegate(Class<?> targetClass, MethodInsnNode mi,
                                         List<StateCandidate> candidates, List<KillToolCandidate> killTools,
-                                        int depth) {
+                                        int depth, boolean deathGateOrigin) {
         if (depth + 1 > DELEGATE_DEPTH_LIMIT) return;
         try {
             Class<?> owner = Class.forName(mi.owner.replace('/', '.'), false, targetClass.getClassLoader());
             MethodNode mn = findMethodNode(owner, mi.name, mi.desc);
             if (mn != null) {
-                scanInstructions(owner, mn, candidates, killTools, depth + 1);
+                scanInstructions(owner, mn, candidates, killTools, depth + 1, deathGateOrigin);
             }
         } catch (ClassNotFoundException ignored) {
             // 委托 owner 不可达（隔离 classloader 等）——下界语义，静默
@@ -766,24 +886,33 @@ public final class GateAnalyzer {
      * 要真正启用需同步补齐读写两侧的类型分派（deadValueOf 按 f.getType() 取
      * getInt/getLong/getDouble，writeCandidateValue 按字段类型 setInt/setLong/setDouble），
      * 属行为扩张（新增写入面），需先有加密/阈值型 Boss 实弹验证，故本轮只做口径修正、不放开。 */
-    private static void classifyFieldRead(List<StateCandidate> candidates, FieldInsnNode f) {
+    private static void classifyFieldRead(List<StateCandidate> candidates, FieldInsnNode f, boolean deathGateOrigin) {
         boolean isStatic = f.getOpcode() == org.objectweb.asm.Opcodes.GETSTATIC;
         if (isStatic) return;  // 静态许可字段介质不可解（v1 支持实例字段/槽两形态已覆盖已知形态）
         switch (f.desc) {
             case "Z" -> addCandidate(candidates, new StateCandidate(
-                CandidateKind.PERMIT_FIELD, f.owner, f.name, f.desc, isStatic, null));
+                CandidateKind.PERMIT_FIELD, f.owner, f.name, f.desc, isStatic, null, deathGateOrigin));
             case "F" -> addCandidate(candidates, new StateCandidate(
-                CandidateKind.DERIVED_BLOOD_FIELD, f.owner, f.name, f.desc, isStatic, null));
+                CandidateKind.DERIVED_BLOOD_FIELD, f.owner, f.name, f.desc, isStatic, null, deathGateOrigin));
             case "I", "D", "J" -> addCandidate(candidates, new StateCandidate(
-                CandidateKind.PROGRESS_FIELD, f.owner, f.name, f.desc, isStatic, null));
+                CandidateKind.PROGRESS_FIELD, f.owner, f.name, f.desc, isStatic, null, deathGateOrigin));
             default -> { }
         }
     }
 
-    /** 去重添加（同 owner+name+kind 不重复）。 */
+    /** 去重添加（同 owner+name+kind 不重复）；后到的死亡门来源候选升级先到条目的
+     *  deathGateOrigin（v1.4.9.11 二次审验 AUDx-02：普通 getHealth 等覆写先扫到该字段时
+     *  条目以 false 入表，isAlive/die 覆写后扫到同一字段被去重丢弃，execCandidates 漏收）。 */
     private static void addCandidate(List<StateCandidate> list, StateCandidate c) {
-        for (StateCandidate ex : list) {
-            if (ex.kind == c.kind && ex.owner.equals(c.owner) && ex.name.equals(c.name)) return;
+        for (int i = 0; i < list.size(); i++) {
+            StateCandidate ex = list.get(i);
+            if (ex.kind == c.kind && ex.owner.equals(c.owner) && ex.name.equals(c.name)) {
+                if (!ex.deathGateOrigin && c.deathGateOrigin) {
+                    list.set(i, new StateCandidate(ex.kind, ex.owner, ex.name, ex.desc, ex.staticField,
+                        ex.compareConst != null ? ex.compareConst : c.compareConst, true));
+                }
+                return;
+            }
         }
         list.add(c);
     }

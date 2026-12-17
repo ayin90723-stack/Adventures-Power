@@ -2,6 +2,7 @@ package com.ayin90723.adventure_power.util;
 
 import com.ayin90723.adventure_power.capability.AdventureProgressCapability;
 import com.ayin90723.adventure_power.capability.IAdventureProgress;
+import com.ayin90723.adventure_power.config.ModConfig;
 import com.ayin90723.adventure_power.milestone.Milestone;
 import com.ayin90723.adventure_power.network.NetworkHandler;
 import net.minecraft.nbt.CompoundTag;
@@ -21,6 +22,10 @@ public final class SyncUtil {
 
     private static final String PERSISTENT_KEY = PersistentDataKeys.ADVENTURE_PROGRESS;
 
+    /** S2C 同步 NBT 附带的服务端预测配置键（P2-40；仅存在于同步包，deserializeNBT 忽略未知键，不落盘） */
+    public static final String SYNC_KEY_VOID_STEP_POWER = "_server_void_step_power";
+    public static final String SYNC_KEY_AWAKEN_VOID_STEP_DASH = "_server_awaken_void_step_dash";
+
     private SyncUtil() {}
 
     /**
@@ -39,6 +44,10 @@ public final class SyncUtil {
             CompoundTag syncData = progress.serializeNBT();
             // 附带里程碑注册表元数据给客户端（用于 tooltip 渲染 + 能力可用性判断）
             syncData.put("_milestone_registry", getRegistryMeta());
+            // 附带参与客户端预测的服务端权威配置值（P2-40）：ModConfig 注册为 COMMON，Forge 不会
+            // 自动同步；客户端以本字段为准，缺省（旧服务端）回退本地配置。旧客户端忽略未知 NBT 键。
+            syncData.putDouble(SYNC_KEY_VOID_STEP_POWER, ModConfig.VOID_STEP_POWER.get());
+            syncData.putDouble(SYNC_KEY_AWAKEN_VOID_STEP_DASH, ModConfig.AWAKEN_VOID_STEP_DASH.get());
             NetworkHandler.INSTANCE.send(
                 PacketDistributor.PLAYER.with(() -> sp),
                 new NetworkHandler.AdventureSyncPacket(syncData)

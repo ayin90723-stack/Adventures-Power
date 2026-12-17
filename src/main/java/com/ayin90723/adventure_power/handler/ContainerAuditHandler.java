@@ -10,6 +10,7 @@ import net.minecraft.network.Connection;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.entity.Entity;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -22,7 +23,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 容器审计驱动（v1.4.9 第一部分 1.6/1.7）——ServerTick END 周期巡检，禁用自由线程。
@@ -75,10 +75,6 @@ public class ContainerAuditHandler {
      *  输出一条 ERROR。 */
     private static final Set<UUID> REBUILD_OFF_WARNED = ConcurrentHashMap.newKeySet();
 
-    /** removalReason accessor 失效告警的一次性标记（审查修 v1.4.9.10）——环境级故障
-     *  （反射基建失效/accessor 未应用），逐轮逐玩家告警必刷屏，故整个进程只记一次。 */
-    private static final AtomicBoolean ACCESSOR_BROKEN_WARNED = new AtomicBoolean(false);
-
     @SubscribeEvent
     public static void onServerTick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
@@ -94,8 +90,9 @@ public class ContainerAuditHandler {
         for (ServerPlayer player : enumeratePlayers(server)) {
             try {
                 auditPlayer(player, gameTime);
-            } catch (Exception e) {
-                // per-player 异常隔离：单个玩家的审计意外不阻断整轮巡检
+            } catch (Throwable e) {
+                // per-player 异常隔离（审查修 CTR-04）：单个玩家的审计意外（含 accessor 失效
+                // 抛出的 AbstractMethodError 等 Error 形态）不阻断整轮巡检、不穿出 tick
                 LOGGER.warn("[容器审计] {} 巡检异常（跳过本轮）", player.getGameProfile().getName(), e);
             }
         }
@@ -105,9 +102,14 @@ public class ContainerAuditHandler {
     private static void auditPlayer(ServerPlayer player, long gameTime) {
         UUID uuid = player.getUUID();
 
-        // ① 两段式门禁（PlayerTickDispatcher 同款 + backup>0）：读空 → reviveCaps → 重读；
-        //    仍空 / 非防御态 → 跳过（零开销）——vp 连招腿③不再使门禁失明
-        IAdventureProgress progress = ContainerRebuilder.twoStageProgress(player);
+        // ① 门禁（审查修 CTR-05）：UUID 归属只读校验必须先于任何 capability 读取/reviveCaps——
+        //    目标 UUID 已被另一个活跃实体占用时走放弃路径，不再 reviveCaps（零副作用）。
+        //    普通玩家仍走两段式门禁（读空 → reviveCaps → 重读；vp 连招腿③不失明）；命中
+        //    归属冲突时只做不 reviveCaps 的只读读取（读到可继续只读审计，读空则跳过本轮）。
+        boolean foreignOwner = ContainerRebuilder.uuidOwnedByActiveOther(player);
+        IAdventureProgress progress = foreignOwner
+            ? ContainerRebuilder.readProgress(player)
+            : ContainerRebuilder.twoStageProgress(player);
         if (progress == null) return;
         if (!progress.isAdventurer() && !progress.isFullyUnlocked()) return;
         float backup = progress.getBackupHealth();
@@ -131,36 +133,38 @@ public class ContainerAuditHandler {
         // ④ 审计（全健康 → 清告警标记返回）
         ContainerAuditor.AuditResult result = ContainerAuditor.audit(player);
         if (result.allHealthy()) {
+            // 审查修 CTR-06：健康即无条件清零连续失败计数，不依赖 WARNED 翻转——此前
+            // WARNED 已被合法门禁分支清掉时旧 FAIL_STREAK 会残留，下次失败提前退避/日志失真
+            FAIL_STREAK.remove(uuid);
             if (WARNED.remove(uuid) != null) {
                 LOGGER.info("[容器审计] {} 容器状态恢复健康（告警清除）", player.getGameProfile().getName());
-                FAIL_STREAK.remove(uuid);
             }
             REBUILD_OFF_WARNED.remove(uuid);
             return;
         }
 
-        // 复查修 P3-1：合法移除理由的告警层短路（与 gateOk 排除集对称）——登出竞态窗口
+        // 复查修 P3-1：合法移除理由的告警层短路（与重建前置门禁 gateBasicsOk 排除集对称）——登出竞态窗口
         // （PlayerLoggedOutEvent 已清四表 → connection 尚在 connections 列表）内
-        // reason=UNLOADED_WITH_PLAYER 的误告警防护；误重建本就被 gateOk 拦，此处只拦
+        // reason=UNLOADED_WITH_PLAYER 的误告警防护；误重建本就被重建前置门禁拦，此处只拦
         // 告警层，重登后首轮审计全绿自愈。DISCARDED 不在此列（respawn 单 tick 完成
         // 审计拍不到；攻击 discard 放行后的 reason=DISCARDED 残留需要重建兜底）
-        // 审查修 v1.4.9.10：读取包 try——原实现无保护，反射基建失效/accessor 未应用时
-        // 异常会抛到 onServerTick 的 per-player catch，本玩家整轮「审计→分级→重建」链
-        // 就此短路（告警不输出、容器不修）且每轮重复。改为按 gateReason=null 降级继续
-        // （等价"无合法移除理由证据"，与 ContainerAuditor 反射失效的降级口径一致），
-        // 异常本身只记一次 WARN
-        net.minecraft.world.entity.Entity.RemovalReason gateReason = null;
-        try {
-            gateReason = ((com.ayin90723.adventure_power.mixin.EntityFieldsAccessor) (Object) player)
-                .adventure_power$getRemovalReason();
-        } catch (Throwable t) {
-            if (ACCESSOR_BROKEN_WARNED.compareAndSet(false, true)) {
-                LOGGER.warn("[容器审计] removalReason accessor 读取失败，本链降级为无证据继续"
-                    + "（后续不再重复告警）", t);
+        // 审查修 CTR-04：removalReason 统一走 ContainerAuditor 的安全读取入口——读取失败
+        // =「无法判断」→ 按无合法移除理由证据继续，不阻断后续分级动作；accessor 失效的
+        // 一次性 WARN 由该入口统一输出，异常（含 Error 形态）不穿出审计/重建/tick。
+        ContainerAuditor.RemovalReasonRead gateReason = ContainerAuditor.readRemovalReason(player);
+        // 二次审验 AUDx-01：removalReason 读取失效时无法判断是否处于合法移除竞态
+        // （登出/换维度）——写侧 fail-closed：只做一次性告警并跳过 revive/修血/重注册，
+        // 不再把“无法判断”当作“无合法移除理由”放行写侧。
+        if (!gateReason.available()) {
+            if (WARNED.put(uuid, Boolean.TRUE) == null) {
+                LOGGER.warn("[容器审计] {} removalReason 读取失效（无法判断移除合法性），仅告警并跳过写侧修复/重建：{}",
+                    player.getGameProfile().getName(), result.describeMissing());
             }
+            return;
         }
-        if (gateReason == net.minecraft.world.entity.Entity.RemovalReason.UNLOADED_WITH_PLAYER
-            || gateReason == net.minecraft.world.entity.Entity.RemovalReason.CHANGED_DIMENSION) {
+        if (gateReason.available()
+            && (gateReason.value() == Entity.RemovalReason.UNLOADED_WITH_PLAYER
+                || gateReason.value() == Entity.RemovalReason.CHANGED_DIMENSION)) {
             // [审查修 v1.4.9.8] 告警标记清理（依据复核报告 13-verify-event.md §1 原#2，成立 P2-3）：
             // 本分支原先是惟一的 return 出口未清 WARNED / REBUILD_OFF_WARNED——其余四个出口
             // （全健康分支 / 一级轻修复 / 重建开关已开 / onLoggedOut）都成对清理。
@@ -168,9 +172,11 @@ public class ContainerAuditHandler {
             // 只剩需要 A2 具体证据的「攻击签名持续」分支 → 「容器缺失 + 无 removalReason 证据」
             // 完全静默（本审计链的产出即告警，静默等于防线失效无日志）。
             // 复核建议原文：把两个 remove 提到该分支之前。此处就地清理，语义等价且最小改动。
-            // 不产生误重建（gateOk 是独立门禁 ContainerRebuilder:90-107），无数据面影响。
+            // 不产生误重建（前置门禁 gateBasicsOk/progressGateOk 独立于告警层），无数据面影响。
+            // 审查修 CTR-06：连续失败计数一并清零，避免恢复后旧 streak 残留导致下次失败提前退避。
             WARNED.remove(uuid);
             REBUILD_OFF_WARNED.remove(uuid);
+            FAIL_STREAK.remove(uuid);
             return;
         }
 

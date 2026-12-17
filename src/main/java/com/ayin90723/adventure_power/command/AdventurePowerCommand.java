@@ -24,6 +24,7 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.event.RegisterCommandsEvent;
@@ -52,7 +53,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>{@code /ap unlock milestone <id> [target]} — 解锁里程碑（走 grantMilestone 唯一入口，含觉醒级联）</li>
  *   <li>{@code /ap unlock all [target]} — 一键全解锁全部里程碑（含觉醒；op 专用）</li>
  *   <li>{@code /ap unlock ability <id> [target]} — 解锁一个<b>被数据包禁用</b>的能力（per-player，NBT 持久化）</li>
- *   <li>{@code /ap activate [target]} — 补发冒险的开始并激活冒险者身份</li>
+ *   <li>{@code /ap activate [target]} — 补发冒险饰品并激活冒险者身份（对已激活/已全解锁玩家同样可用：
+ *       清一次性发放标记后重走发放链，饰品真丢失可恢复；未激活/已激活/已持有分别回报）</li>
  *   <li>{@code /ap disabled} — 列出当前被禁用的能力</li>
  *   <li>{@code /ap die [player]} — <b>受困态逃生指令</b>（v1.4.9，权限 0）：保证能死的保底出口</li>
  * </ul>
@@ -513,12 +515,23 @@ public class AdventurePowerCommand {
     // ===== /ap activate [target]（补发饰品 + 激活冒险者） =====
 
     /**
-     * 补发冒险的开始并激活冒险者身份。
+     * 补发冒险饰品并激活冒险者身份。
      * <p>
-     * 应对首次发放锁死场景：GOT_BEGIN_KEY 在发放瞬间置位，未激活玩家若丢失饰品
-     * （落地消失/丢弃）将永不补发、永远无法激活。本指令先清除该标记再走
-     * {@code giveAdventureBeginIfNeeded} 补发链，之后由 {@code checkAndActivateAdventurer}
-     * 完成激活（含 fullyUnlocked 版本飞升玩家直接补激活的分支）。
+     * 审查修 P2-32（INF-03）：不再拒绝已激活玩家——对任何玩家显式清除一次性发放相关标记
+     * （GOT_BEGIN_KEY / ADVENTURE_ITEM_GRANTED / VERIFIED_BEGIN_ITEM_KEY）后重走
+     * {@code giveAdventureBeginIfNeeded} + {@code checkAndActivateAdventurer}：
+     * <ul>
+     *   <li>首次发放锁死（未激活 + 已丢饰品）：补发「冒险的开始」并激活；</li>
+     *   <li>已激活但饰品真丢失（丢入岩浆/虚空/容器被毁）：补发「冒险的开始」；</li>
+     *   <li>fullyUnlocked 但 adventurer=false（版本迁移不一致态）或已全解锁但两手空空：
+     *       补发「冒险的终点」并补激活（持「开始」则替换为「终点」）；</li>
+     *   <li>幂等：已激活且已持有与当前进度匹配的饰品（全解锁=终点，否则冒险的开始/终点任一）
+     *       时直接早退，不清标记、不重复发放，回报 already_adventurer（沿用原返回码 0）；</li>
+     *   <li>消息：仅在已激活且匹配饰品确已在身上（背包/盔甲/副手/Curios）后回报成功
+     *       activated；背包满导致饰品落地时该物品不在持有列表，回报 activate_failed 提示
+     *       （物品已由 giveAdventureBeginIfNeeded 落在玩家脚下，腾出空间后可重试）。</li>
+     * </ul>
+     * 仅 op（命令树 requires 2）可执行。
      */
     private static int activate(CommandContext<CommandSourceStack> ctx, ServerPlayer player)
             throws CommandSyntaxException {
@@ -529,22 +542,42 @@ public class AdventurePowerCommand {
             return 0;
         }
         IAdventureProgress progress = progressOpt.get();
-        if (progress.isAdventurer()) {
+        // 幂等早退：已激活且已持有与当前进度匹配的饰品——不重复发放（避免已激活玩家反复
+        // 执行本指令刷物品）；持「开始」的全解锁玩家不早退，进入发放链由替换分支升级为终点
+        if (progress.isAdventurer() && (progress.isFullyUnlocked()
+                ? AdventureItemNbtUtil.playerHasAdventureEnd(player)
+                : AdventureItemNbtUtil.playerHasAdventureItem(player))) {
             ctx.getSource().sendSuccess(
                 () -> Component.translatable("command.adventure_power.already_adventurer"), false);
             return 0;
         }
-        // 清除首次发放标记以绕过锁死（仅未激活玩家执行；后续由 giveAdventureBeginIfNeeded 重新置位）
-        player.getPersistentData().remove(PersistentDataKeys.GOT_BEGIN_KEY);
+        // 显式清一次性发放标记以绕过自动补发锁（后续由 giveAdventureBeginIfNeeded 按当前状态重新置位）：
+        // GOT_BEGIN_KEY=首次发放锁；ADVENTURE_ITEM_GRANTED=自动补发/全解锁/已激活补发锁；
+        // VERIFIED_BEGIN_ITEM_KEY=开局安全网已执行落盘标记（清后下次登录重新检查；本次补发后
+        // GOT_BEGIN/ADVENTURE_ITEM_GRANTED 会重新置位，不产生自动重复发放）。
+        CompoundTag persistent = player.getPersistentData();
+        persistent.remove(PersistentDataKeys.GOT_BEGIN_KEY);
+        persistent.remove(PersistentDataKeys.ADVENTURE_ITEM_GRANTED);
+        persistent.remove(PersistentDataKeys.VERIFIED_BEGIN_ITEM_KEY);
         CapabilityLifecycleHandler.giveAdventureBeginIfNeeded(player);
         CapabilityLifecycleHandler.checkAndActivateAdventurer(player);
-        if (progress.isAdventurer()) {
+        // 成功判据：已激活且匹配饰品确已持有（入包/Curios）；背包满落地分支物品不在持有列表，
+        // 按失败回报，不虚报成功
+        boolean hasExpectedItem = progress.isFullyUnlocked()
+            ? AdventureItemNbtUtil.playerHasAdventureEnd(player)
+            : AdventureItemNbtUtil.playerHasAdventureItem(player);
+        if (progress.isAdventurer() && hasExpectedItem) {
+            // 二次审验 AUDx-05：全解锁玩家补发/替换的是「冒险的终点」，消息按分支选用对应文案。
+            String okKey = progress.isFullyUnlocked()
+                ? "command.adventure_power.activated_end" : "command.adventure_power.activated";
             ctx.getSource().sendSuccess(
-                () -> Component.translatable("command.adventure_power.activated"), false);
+                () -> Component.translatable(okKey), false);
             return 1;
         }
+        String failKey = progress.isFullyUnlocked()
+            ? "command.adventure_power.activate_failed_end" : "command.adventure_power.activate_failed";
         ctx.getSource().sendFailure(
-            Component.translatable("command.adventure_power.activate_failed", player.getDisplayName()));
+            Component.translatable(failKey, player.getDisplayName()));
         return 0;
     }
 

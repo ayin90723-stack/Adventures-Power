@@ -213,6 +213,13 @@ public abstract class PiercingGazeLivingEntityMixin {
                         PiercingGazeUtil.afterPierceFallback(self, source, amount, healthBefore, absorptionBefore);
                         // 穿透反馈（posted+blocked = Boss 拦截后原版管线已结算的穿透）
                         PiercingGazeUtil.pierceFeedback(self);
+                        // 审查修 v1.4.9.11（CMB-04）：本分支同样已由 Layer 2 完成结算（原版管线
+                        // 已扣血 + 本处兜底）——补置穿透标记，让 Layer 0 消费后直接放行；否则
+                        // 仅当 afterPierceFallback 未能留下可读降血（引擎 exhausted/被回写/
+                        // maxHp<=0 致 fallbackDamage=0 等）时，Layer 0 会按“血量未降”再跑一轮
+                        // 穿透三连（二次 post + 二次 actuallyHurt）。depth==0（非 intercept 链）
+                        // 时为 no-op；最外层 finally 清理，嵌套安全。
+                        PiercingGazeUtil.markPiercedInCurrentHurt(self);
                     } else {
                         // 情况 A：Boss 完全拦截 hurt()（未走到 actuallyHurt，事件未 post）
                         // -> 补 post LivingHurtEvent（让淬魂等监听器正常处理）+ actuallyHurt 直写。
@@ -221,7 +228,13 @@ public abstract class PiercingGazeLivingEntityMixin {
                         // 风暴守卫：post 期间第三方监听器用同一源递归 target.hurt() 时，
                         // 递归层 HEAD 压栈捕获到本层 IN_PIERCING=true 即可跳过穿透阻断递归
                         PiercingGazeUtil.IN_PIERCING.set(true);
-                        float effectiveAmount = PiercingGazeUtil.postHurtEvent(self, source, amount);
+                        // 审查修 v1.4.9.11（CMB-02）：首跳用预览事件（保留第三方 max 语义），
+                        // 本模组防御方禁疗易伤只在下方 actuallyHurt 的真实事件应用一次
+                        float effectiveAmount = PiercingGazeUtil.postPreviewHurtEvent(self, source, amount);
+                        // 审查修 v1.4.9.11（CMB-05）：在真正调用 actuallyHurt（扣血提交点）之前
+                        // 置位本层 interceptAttackHurt 的 committed——此后即便 afterPierceFallback/
+                        // pierceFeedback/后续注入抛异常，顶层 catch 也不会再重发 target.hurt
+                        PiercingGazeUtil.markHurtDamageCommitted(self);
                         // actuallyHurt 直写 + 血量兜底 + 死亡结算补完 + 清无敌字段
                         PiercingGazeUtil.invokeActuallyHurt(self, source, effectiveAmount);
                         cir.setReturnValue(true);

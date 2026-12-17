@@ -182,15 +182,25 @@ public class MilestoneRegistry {
             return;
         }
 
-        Set<String> seenIds = new HashSet<>();
+        // 审查修 P2-36（PRG-04）：同一文件内重复里程碑 ID 真正「使用最后一个」——解析前按 id 去重
+        // （保留首次出现位置、后者定义覆盖前者），确保 loaded/milestones/byId/getMilestoneCount
+        // 全部以唯一 ID 为口径（此前 loaded 保留两份：getMilestoneCount 含重复而 unlockedMilestones
+        // 集合按 ID 只计一次 → areAllMilestonesUnlocked 恒 false、觉醒/终点不可达）。
+        // merge 路径已在 mergeById 按 id 去重；替换模式与同文件重复统一由此处兜底。
+        JsonArray dedupedArr = dedupeById(arr);
         // 能力 ID → 首次出现的里程碑（检测同一能力挂多个里程碑的归属歧义）
         Map<String, String> abilityFirstSeen = new HashMap<>();
         // 被禁能力 ID → 归属里程碑 id（v1.4.0 审查修复：disabled 能力的 countAtUnlock
         // 不能在解析循环内用 JSON 原始下标设置——某条目损坏被跳过时 JSON 下标与
         // loaded 最终列表位置错位；改为记录归属，applyMilestones 后按最终位置统一设置）
         Map<String, String> disabledAbilityOwner = new HashMap<>();
-        for (int i = 0; i < arr.size(); i++) {
-            JsonObject obj = arr.get(i).getAsJsonObject();
+        for (int i = 0; i < dedupedArr.size(); i++) {
+            JsonElement rawElement = dedupedArr.get(i);
+            if (!rawElement.isJsonObject()) {
+                LOGGER.warn("[MilestoneRegistry] milestone #{} 不是 JSON 对象，跳过", i);
+                continue;
+            }
+            JsonObject obj = rawElement.getAsJsonObject();
             try {
                 String id = obj.get("id").getAsString();
                 // 审查修 P2#2：空/空白 id 会在 milestoneNbtKey 的 charAt(0) 抛
@@ -199,11 +209,6 @@ public class MilestoneRegistry {
                     LOGGER.warn("[MilestoneRegistry] milestone #{} 的 id 为空白字符串，跳过", i);
                     continue;
                 }
-
-                if (seenIds.contains(id)) {
-                    LOGGER.warn("[MilestoneRegistry] 重复的 milestone ID: {}，使用最后一个", id);
-                }
-                seenIds.add(id);
 
                 String name = obj.get("name").getAsString();
 
@@ -393,7 +398,9 @@ public class MilestoneRegistry {
             applyMilestones(List.of());
             return;
         }
-        List<Milestone> loaded = new ArrayList<>();
+        // 审查修 P2-36（PRG-04）：服务端已去重，这里再按 id 去重作防御——保证客户端
+        // metadata 的 getMilestoneCount/byId 口径同样唯一（保留首次出现位置、后者覆盖）
+        LinkedHashMap<String, Milestone> deduped = new LinkedHashMap<>();
         for (int i = 0; i < count; i++) {
             CompoundTag mTag = registryMeta.getCompound("m_" + i);
             String id = mTag.getString("id");
@@ -421,9 +428,12 @@ public class MilestoneRegistry {
                     ? new ResourceLocation(trigTag.getString("item")) : null;
                 trigger = new TriggerDef(type, y, entity, dimension, item);
             }
-            loaded.add(new Milestone(id, name, List.copyOf(abilities), advancement, trigger));
+            if (deduped.containsKey(id)) {
+                LOGGER.warn("[MilestoneRegistry] 客户端元数据中重复的 milestone ID: {}，使用最后一个", id);
+            }
+            deduped.put(id, new Milestone(id, name, List.copyOf(abilities), advancement, trigger));
         }
-        applyMilestones(loaded);
+        applyMilestones(new ArrayList<>(deduped.values()));
         LOGGER.info("[MilestoneRegistry] 客户端从 NBT 加载完成: {} 个里程碑", milestones.size());
     }
 
@@ -562,6 +572,34 @@ public class MilestoneRegistry {
         result.add("milestones", finalArr);
         if (disabledAbilities.size() > 0) {
             result.add("disabled_abilities", disabledAbilities);
+        }
+        return result;
+    }
+
+    /**
+     * 按 id 去重同一份 milestones 数组（审查修 P2-36 / PRG-04）：保留首次出现位置，
+     * 后者定义覆盖前者（{@link LinkedHashMap#put} 对已存在键保持原插入顺序、只替换值）。
+     * 无 id / 非字符串 id / 空白 id 的条目（以及非对象条目）不参与去重、保留原位置，
+     * 后续解析循环照旧告警并跳过——不去重这些非法条目，以免掩盖数据包错误。
+     */
+    private static JsonArray dedupeById(JsonArray arr) {
+        LinkedHashMap<String, JsonElement> ordered = new LinkedHashMap<>();
+        int anonymous = 0;
+        for (JsonElement e : arr) {
+            String id = e.isJsonObject() ? tryGetString(e.getAsJsonObject(), "id") : null;
+            if (id != null && !id.isBlank()) {
+                if (ordered.containsKey(id)) {
+                    LOGGER.warn("[MilestoneRegistry] 重复的 milestone ID: {}，使用最后一个", id);
+                }
+                ordered.put(id, e);
+            } else {
+                // 非法/匿名条目用 NUL 控制符前缀占位，避免与合法 id 冲突；保持其原有相对位置
+                ordered.put("\u0000anonymous#" + (anonymous++), e);
+            }
+        }
+        JsonArray result = new JsonArray();
+        for (JsonElement e : ordered.values()) {
+            result.add(e);
         }
         return result;
     }

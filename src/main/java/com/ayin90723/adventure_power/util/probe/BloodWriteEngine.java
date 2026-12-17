@@ -114,7 +114,7 @@ public final class BloodWriteEngine {
         // → 嵌套 execute → 同方法再探 → 无限递归（SOE）。重入时跳过走梯直接 raw（v1.4.1 行为）；
         // 不设置调用方上下文——保持外层调用方（嵌套日志归属外层）
         if (REENTRANT.get()) {
-            HealthUtil.setAllHealthLikeRaw(target, targetHealth);
+            HealthUtil.setAllHealthLikeRawGuarded(target, targetHealth);
             return true;
         }
         if (!ModConfig.QUENCH_ENGINE_ENABLED.get()) {
@@ -197,7 +197,7 @@ public final class BloodWriteEngine {
             // RuntimeException、LinkageError 等）
             if (t instanceof VirtualMachineError vme) throw vme;
             try {
-                HealthUtil.setAllHealthLikeRaw(target, targetHealth);
+                HealthUtil.setAllHealthLikeRawGuarded(target, targetHealth);
             } catch (Throwable ignored) {
             }
             return false;
@@ -263,7 +263,7 @@ public final class BloodWriteEngine {
 
         // ③ engine-exhausted 静默封存：不再走梯，仅保留 raw 显示层兜底（血条反馈，开销小）
         if (st.exhausted) {
-            HealthUtil.setAllHealthLikeRaw(target, targetHealth);
+            HealthUtil.setAllHealthLikeRawGuarded(target, targetHealth);
             return false;
         }
 
@@ -305,11 +305,18 @@ public final class BloodWriteEngine {
 
         // ⑤' L4 广义写路径：按行为找"调了它 getHealth 就动"的写方法
         // （覆盖加密存血/双字段校验/不变量维护型；方法探针协议见 L4MethodProbe）
-        if (ModConfig.QUENCH_LAYER4_ENABLED.get() && L4MethodProbe.strike(target, targetHealth)) {
-            st.graphNoHit = false;
-            st.l3NoMap = false;
-            logWalk(target, st, "L4 广义写路径");
-            return true;
+        boolean l4Transient = false;
+        if (ModConfig.QUENCH_LAYER4_ENABLED.get()) {
+            int l4 = L4MethodProbe.strike(target, targetHealth);
+            if (l4 == L4MethodProbe.STRIKE_HIT) {
+                st.graphNoHit = false;
+                st.l3NoMap = false;
+                logWalk(target, st, "L4 广义写路径");
+                return true;
+            }
+            // 审查修 v1.4.9.11（P2-06/ENG-07）：L4 扫描瞬态异常（三态 TRANSIENT）不是
+            // "该类无写路径"——本轮后续补探/L5 失败也不得置 exhausted，下次调用仍可进 L4
+            l4Transient = l4 == L4MethodProbe.STRIKE_TRANSIENT_ERROR;
         }
 
         // ⑥ 封存前放宽补探（一次性 tombstone）：放宽反向地板全图补探反向形态候选
@@ -335,11 +342,19 @@ public final class BloodWriteEngine {
         }
 
         // ⑦ 全层放弃：raw 显示层兜底（保持 v1.4.1 行为）+ 静默封存
-        HealthUtil.setAllHealthLikeRaw(target, targetHealth);
-        st.exhausted = true;
-        if (!st.walkLogged) {
-            st.walkLogged = true;
-            DebugLog.probe("[走梯] {} 全层放弃 → engine-exhausted（影杀兜底通道独立运行）",
+        // 审查修 F-04：raw 兜底走防反升版本——合成血多存储升级失败时只写主槽 A 会在 D<B 时
+        // 抬高总读数（治疗）；防反升版检测到读数反升即撤销 raw 改写
+        HealthUtil.setAllHealthLikeRawGuarded(target, targetHealth);
+        if (!l4Transient) {
+            st.exhausted = true;
+            if (!st.walkLogged) {
+                st.walkLogged = true;
+                DebugLog.probe("[走梯] {} 全层放弃 → engine-exhausted（影杀兜底通道独立运行）",
+                    target.getClass().getSimpleName());
+            }
+        } else {
+            // L4 瞬态异常：保留可重试状态，不写 exhausted（下次 executeInner 仍走完整梯/L4）
+            DebugLog.probe("[走梯] {} L4 扫描瞬态异常，本轮不封存（下次可重试 L4）",
                 target.getClass().getSimpleName());
         }
         return false;
@@ -517,7 +532,10 @@ public final class BloodWriteEngine {
                 boolean ok = false;
                 try {
                     if (path.entryBitPacked) {
-                        bitsWrite(entry, path.entryField, Float.floatToRawIntBits(writeValue * path.entryScale) & 0xFFFFFFFFL);
+                        // 审查修 v1.4.9.11（P2-01/ENG-02）：long 位打包永久写保留高 32 位（原掩码清零）
+                        long curBits = bitsRead(entry, path.entryField);
+                        bitsWrite(entry, path.entryField, (curBits & 0xFFFFFFFF00000000L)
+                            | (Float.floatToRawIntBits(writeValue * path.entryScale) & 0xFFFFFFFFL));
                     } else {
                         Class<?> ft = path.entryField.getType();
                         if (ft == Float.class || ft == Object.class) {
@@ -718,7 +736,9 @@ public final class BloodWriteEngine {
                         for (float scale : BIT_SCALES) {
                             float refScaled = reading * scale;
                             if (refScaled <= 0.0F || Math.abs(decoded - refScaled) > gateTol * scale) continue;
-                            long probeBits = Float.floatToRawIntBits(decoded - eps * scale) & 0xFFFFFFFFL;
+                            // 审查修 v1.4.9.11（P2-01）：探针瞬态写保留高 32 位（原掩码清零）
+                            long probeBits = (origBits & 0xFFFFFFFF00000000L)
+                                | (Float.floatToRawIntBits(decoded - eps * scale) & 0xFFFFFFFFL);
                             float before = target.getHealth();
                             bitsWrite(entryObj, f, probeBits);
                             float after;
@@ -729,7 +749,9 @@ public final class BloodWriteEngine {
                             }
                             if (Math.abs(after - before) < verifyTh) continue;
                             if (Math.abs(after - (reading - eps)) > driftTol) continue;
-                            bitsWrite(entryObj, f, Float.floatToRawIntBits(writeValue * scale) & 0xFFFFFFFFL);
+                            // 审查修 v1.4.9.11（P2-01/ENG-02）：永久写保留 long 高 32 位
+                            bitsWrite(entryObj, f, (origBits & 0xFFFFFFFF00000000L)
+                                | (Float.floatToRawIntBits(writeValue * scale) & 0xFFFFFFFFL));
                             return new DrillHit(f, true, scale);
                         }
                         continue;

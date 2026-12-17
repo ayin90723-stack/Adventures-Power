@@ -1,10 +1,13 @@
 package com.ayin90723.adventure_power.util;
 
 import com.ayin90723.adventure_power.mixin.LivingEntityFieldsAccessor;
+import com.mojang.logging.LogUtils;
 import net.minecraft.world.entity.LivingEntity;
+import org.slf4j.Logger;
 
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 读数可信原语：攻击/防御链关键读血点的统一对账入口（v1.4.8）。
@@ -27,7 +30,7 @@ import java.util.WeakHashMap;
  * <ol>
  *   <li>方法读 {@code getHealth()}（可能被覆写/JVM 层注入谎报）；</li>
  *   <li>数据层直读 {@code DataItem.value}（绕过一切方法体钩子——{@link HealthUtil#getHealthDirect}）；</li>
- *   <li>容器事实 {@link #isFactuallyDead}（isRemoved / deathTime 直读——存活判定不依赖
+ *   <li>容器/字段事实 {@link #isFactuallyDead}（isRemoved / dead 字段直读 / deathTime 直读——存活判定不依赖
  *       血量读数，对 liveness 谎报免疫；与 GateOracle confirmDead 同一判据族）。</li>
  * </ol>
  * <p>
@@ -39,6 +42,10 @@ public final class TrustedRead {
 
     private TrustedRead() {
     }
+
+    private static final Logger LOGGER = LogUtils.getLogger();
+    /** accessor 直读失败只告警一次（映射/布局异常），避免热路径刷屏。 */
+    private static final AtomicBoolean ACCESSOR_FAILED_LOGGED = new AtomicBoolean();
 
     /** 对账结果：方法读/数据直读/采纳值/一致性标记。 */
     public record Result(float direct, float reported, float value, boolean consistent) {
@@ -84,17 +91,32 @@ public final class TrustedRead {
     }
 
     /**
-     * 容器事实死亡判定（第三方）：isRemoved 或 deathTime&gt;0。
+     * 容器/字段事实死亡判定（第三方）：isRemoved、{@code LivingEntity.dead} 字段直读、
+     * 或 deathTime&gt;0 任一成立。
      * <p>
      * 死亡事实不依赖血量读数——两类读数失真（架空/谎报）都影响不到它。与 GateOracle
      * confirmDead 的硬证据判据同族（那边另含死亡流程证据，这里是最小公共子集，供
      * 攻击链上的快速裁决）。
+     * <p>
+     * 审查修 HLT-09：纳入 {@code dead} 字段直读（{@link LivingEntityFieldsAccessor#adventure_power$isDead()}）。
+     * 原版 {@code die()} 只置 {@code dead=true} 并发事件/掉落，{@code deathTime} 要到后续
+     * {@code tickDeath()} 才自增、移除更晚；同 tick 窗口内只认 isRemoved||deathTime 会把刚 die
+     * 的目标误报为“存活”，放行淬魂/审判兜底回写正血（F-01 根因之一）。dead 直读不受
+     * {@code isRemoved()} 被 EntityLivenessMixin 覆写的影响。
+     * <p>
+     * 异常回退：accessor 转换/读取失败时保持既有保守方向返回 false（仅 isRemoved 已为 true
+     * 才判死），并一次性 WARN 记录，便于排查映射/布局异常。
      */
     public static boolean isFactuallyDead(LivingEntity target) {
         if (target.isRemoved()) return true;
         try {
-            return ((LivingEntityFieldsAccessor) target).adventure_power$getDeathTime() > 0;
+            LivingEntityFieldsAccessor fields = (LivingEntityFieldsAccessor) target;
+            return fields.adventure_power$isDead() || fields.adventure_power$getDeathTime() > 0;
         } catch (Exception e) {
+            if (ACCESSOR_FAILED_LOGGED.compareAndSet(false, true)) {
+                LOGGER.warn("[可信读] LivingEntity.dead/deathTime 直读失败，"
+                    + "isFactuallyDead 回退为仅 isRemoved 判定", e);
+            }
             return false;
         }
     }

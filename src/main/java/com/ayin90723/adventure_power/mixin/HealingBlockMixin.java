@@ -26,10 +26,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 新增的玩家分支（依据 12-verify-mixin.md §P1-4 终裁：类 javadoc 过期，权威文档
  * docs/能力详解.md:525 已记"对玩家纯拒绝即止不进引擎"，故此处按文档对齐）。
  * 默认配置下（healing_block_pvp_enabled=false + CombatAbilityHandler 早退）玩家分支
- * 不可达，本次只修注释、不动逻辑。
+ * 不可达，该批只修注释、不动逻辑（死亡抗拒无敌期跳过见类末尾 PVP 分层段，P2-18）。
  * <p>
  * <b>跟踪层 ({@code setHealth} RETURN)</b>：记录每次合法血量下降后的新低点，
- * 只要实体走 {@code LivingEntity.setHealth()} 路径就会同步追踪值。
+ * 只要实体走 {@code LivingEntity.setHealth()} 路径就会同步追踪值（死亡抗拒无敌期除外，
+ * 见下方 PVP 分层段）。
  * <p>
  * <b>钳制层 ({@code tick()} TAIL + ServerTickEnd)</b>：tick 末尾做最终检查，
  * 血量高于低点则先直写真血，再走完整 {@code setHealth()} 链——对覆写
@@ -40,11 +41,17 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * <p>
  * 覆盖所有回血路径：原版 heal()（LivingHealEvent cancel）、原版 setHealth
  * （HEAD 改写）、重写 setHealth 不调 super 的 Boss（tick 末直写真血兜底）。
+ * <p>
+ * <b>PVP 分层（v1.4.9.11 审查修 P2-18/DEF-01）</b>：死亡抗拒仍可救场，禁疗只禁治疗/回血、
+ * 不禁死亡抗拒。目标处于死亡抗拒无敌期时，本类三层（HEAD 源头拦截 / RETURN 低点更新 /
+ * tick 末钳制）一律不介入——救场前致死伤害留下的低点 0 不得把 {@code DeathDefyHandler}
+ * 恢复的血量钳回；低点由救场处理器经 {@code HealingBlockEffect.resetTrackedLowPointAfterRescue}
+ * 重置为恢复血量，禁疗标记与觉醒易伤保留，无敌结束后钳制以恢复血量为新起点。
  */
 @Mixin(value = LivingEntity.class, priority = 2000)
 public class HealingBlockMixin {
 
-    /** 源头层：{@code setHealth()} HEAD —— 禁疗期间回血请求直接改写为低点 */
+    /** 源头层：{@code setHealth()} HEAD —— 禁疗期间回血请求取消（玩家纯拒绝即止，Boss 另走引擎压回低点）；死亡抗拒无敌期跳过 */
     @Inject(method = "m_21153_", at = @At("HEAD"), cancellable = true)
     private void onSetHealthHead(float health, CallbackInfo ci) {
         LivingEntity self = (LivingEntity) (Object) this;
@@ -52,6 +59,11 @@ public class HealingBlockMixin {
             return;
         }
         if (!HealingBlockEffect.isActive(self)) {
+            return;
+        }
+        // 审查修 P2-18/DEF-01：死亡抗拒无敌期禁疗不介入（源头层同样跳过，避免把无敌期内
+        // 合法的血量抬升当作回血请求 cancel；低点已由救场处理器重置为恢复血量）
+        if (HealingBlockEffect.isDeathDefyInvulnerable(self)) {
             return;
         }
         Float tracked = HealingBlockEffect.getTrackedHealth(self);
@@ -93,6 +105,11 @@ public class HealingBlockMixin {
         if (!HealingBlockEffect.isActive(self)) {
             return;
         }
+        // 审查修 P2-18/DEF-01：无敌期不更新低点——救场写回的满血不是新的合法低点，
+        // 无敌期内任何 setHealth 都不应把低点下探（否则救场血会被后续钳制回低点）
+        if (HealingBlockEffect.isDeathDefyInvulnerable(self)) {
+            return;
+        }
         Float tracked = HealingBlockEffect.getTrackedHealth(self);
         // 架空参照读数：自定义血条实体（亚波伦）原版槽被架空，getHealthDirect 读到不动值，
         // 跟踪层必须取真实血量才能正确记录低点
@@ -127,6 +144,12 @@ public class HealingBlockMixin {
             return;
         }
         if (!HealingBlockEffect.isActive(self)) {
+            return;
+        }
+        // 审查修 P2-18/DEF-01：死亡抗拒无敌期跳过 tick 末钳制——原顺序下本层先把救场
+        // 血量钳回致死低点 0，DeathDefyMixin tick TAIL 再拉回满血，形成 0↔满血震荡并使
+        // 下一 tick baseTick 读到 0 血推进 deathTime/tickDeath。
+        if (HealingBlockEffect.isDeathDefyInvulnerable(self)) {
             return;
         }
         Float tracked = HealingBlockEffect.getTrackedHealth(self);

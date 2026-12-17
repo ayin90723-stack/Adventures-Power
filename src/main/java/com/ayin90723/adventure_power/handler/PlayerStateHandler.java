@@ -12,8 +12,11 @@ import com.ayin90723.adventure_power.util.ProgressCache;
 import com.ayin90723.adventure_power.util.RejectHealthManipUtil;
 import com.mojang.logging.LogUtils;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import net.minecraft.ChatFormatting;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -29,6 +32,7 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.monster.Monster;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
@@ -96,6 +100,12 @@ public class PlayerStateHandler {
      *  默认 base 0.1 + (-5.0) → 0，任何外部 base 修改/正 modifier 加成（正常量级
      *  ≤0.x）都无法把结果抬离 0——绝对定身。若外部挂 -5 量级负加成本就意图定身。 */
     private static final double SANCTUARY_LOCK_SENTINEL = -5.0;
+
+    /** 旧版庇护 base 残留迁移的一次性弱集合（每个 AttributeInstance 只判定一次，v1.4.9.11）：
+     *  原实现在非庇护分支每 tick 对所有玩家把 base≈0/≈觉醒目标值写回 0.1，会持续覆盖其他
+     *  模组用 base 实现的定身/减速。迁移只做一次，之后不再读写 baseValue。 */
+    private static final Set<AttributeInstance> SANCTUARY_BASE_MIGRATED =
+        Collections.newSetFromMap(Collections.synchronizedMap(new WeakHashMap<>()));
 
     // ========================================================================
     //  1. 灵魂绑定 (SoulBind) — 死亡保 Buff + 经验
@@ -225,6 +235,14 @@ public class PlayerStateHandler {
             player.getPersistentData().putBoolean(PersistentDataKeys.VERIFIED_BEGIN_ITEM_KEY,
                 origPersistData.getBoolean(PersistentDataKeys.VERIFIED_BEGIN_ITEM_KEY));
         }
+        // 一次性饰品发放标记同样转移（根级 key：死亡/末地 credits 的 Clone 不自动复制；
+        // 与 CapabilityLifecycleHandler.onPlayerClone 的清单同步补齐，两处都写幂等）
+        if (origPersistData.contains(PersistentDataKeys.ADVENTURE_ITEM_GRANTED)) {
+            player.getPersistentData().putBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED,
+                origPersistData.getBoolean(PersistentDataKeys.ADVENTURE_ITEM_GRANTED));
+        }
+        // 全视之眼隐藏夜视来源标记随 Clone 转移（死亡时旧效果已清除，不携带陈旧标记）
+        AllSeeingHandler.transferAppliedMarker(original, player, event.isWasDeath());
 
         // 维度切换后恢复翱翔飞行能力（mayfly 被重置）
         // 非死亡 clone（维度切换）时保留原有的飞行状态，防止飞行中穿越传送门后坠落
@@ -241,8 +259,8 @@ public class PlayerStateHandler {
         // 清理 ATTR_OWNER 中该玩家条目：玩家登出不触发 setRemoved，
         // 否则 value 强引用会阻止 ServerPlayer 被 GC（内存泄漏）
         RejectHealthManipUtil.clearOwner(event.getEntity());
-        // 不清理 ORIGINAL_MOVE_SPEED：庇护期间登出后,重登时 tickSanctuarySpeed（门禁前执行）
-        // 的 else 分支需 remove 恢复原始速度
+        // 庇护速度只走 transient modifier（不落盘）：登出随实体销毁消失；重登时
+        // tickSanctuarySpeed（门禁前执行）的 else 分支仍会兜底 remove 本模组哨兵 modifier。
     }
 
     // ========================================================================
@@ -672,14 +690,16 @@ public class PlayerStateHandler {
                 sanctuarySpeedAttr.removeModifier(SANCTUARY_SPEED_MODIFIER_UUID);
             }
             // 旧版（v1.4.3 及之前）庇护写 base 的残留迁移：崩溃/强杀场景下 base 可能
-            // 残留庇护目标值（0 或 0.1×配置），还原原版默认 0.1——防止玩家移动永久
-            // 锁死。幂等：还原后 base=0.1 不再触发；非本模组残留值不匹配不动作
-            // （与旧版"当前值 ≈ 本模组庇护写入值则回归 0.1"的残留判定同语义）。
-            double base = sanctuarySpeedAttr.getBaseValue();
-            double awakenTarget = 0.1 * ModConfig.AWAKEN_SANCTUARY_SPEED.get();
-            if (Math.abs(base) <= 0.001 || Math.abs(base - awakenTarget) <= 0.001) {
-                if (Math.abs(base - 0.1) > 0.001) {
-                    sanctuarySpeedAttr.setBaseValue(0.1);
+            // 残留庇护目标值（0 或 0.1×配置），首次见到该 AttributeInstance 时还原默认 0.1。
+            // 每实例只判定一次（弱集合）：之后本模组不再读写 baseValue，其他模组用 base
+            // 实现的定身/减速（0 / 0.03 等）不会被本模组持久覆盖。
+            if (SANCTUARY_BASE_MIGRATED.add(sanctuarySpeedAttr)) {
+                double base = sanctuarySpeedAttr.getBaseValue();
+                double awakenTarget = 0.1 * ModConfig.AWAKEN_SANCTUARY_SPEED.get();
+                if (Math.abs(base) <= 0.001 || Math.abs(base - awakenTarget) <= 0.001) {
+                    if (Math.abs(base - 0.1) > 0.001) {
+                        sanctuarySpeedAttr.setBaseValue(0.1);
+                    }
                 }
             }
         }

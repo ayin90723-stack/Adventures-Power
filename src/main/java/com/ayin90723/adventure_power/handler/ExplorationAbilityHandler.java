@@ -42,7 +42,7 @@ public class ExplorationAbilityHandler {
     // ==================== 大地之力 — 挖掘速度 ====================
 
     /**
-     * 大地之力：提升玩家挖掘速度。公式：originalSpeed × multiplier
+     * 大地之力：提升玩家挖掘速度。公式：event.getNewSpeed() × multiplier（保留前序监听器的 newSpeed 修改）
      * <p>
      * 双端处理：BreakSpeed 是双端事件。服务端决定实际破坏进度，客户端若不应用
      * 同样的倍率，进度条按原速增长而破坏按加速完成，表现为「进度条突然跳满」。
@@ -60,7 +60,9 @@ public class ExplorationAbilityHandler {
                 AbilityGate.effectiveCount(progress, AbilityIds.DIGGING_POWER),
                 progress.isFullyUnlocked(), Float.MAX_VALUE);
 
-            float speed = event.getOriginalSpeed();
+            // 以 getNewSpeed() 为基准（而非 getOriginalSpeed）：BreakSpeed 的 newSpeed 是
+            // 供监听器链式修改的当前值，前序其他模组的加成/修正必须保留，不能覆盖。
+            float speed = event.getNewSpeed();
             // 觉醒：取消水中/空中挖掘惩罚（反向补偿原版 getDestroySpeed 的 /5）
             // 原版条件：眼在水中且无水下速掘附魔 -> /5；未着地 -> /5（飞行也受此惩罚）
             if (progress.isFullyUnlocked()) {

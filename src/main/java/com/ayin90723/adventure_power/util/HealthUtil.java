@@ -708,6 +708,119 @@ public class HealthUtil {
     }
 
     /**
+     * 上限/极限类"血量写方法"名字判定（L1 通用 setter 与 L4 方法探针共用的候选闸）。
+     * <p>
+     * setMaxHealth/setMaxHp/setHealthCap/applyHealthLimit 等改的是 MAX_HEALTH/上限属性或
+     * 自定义上限字段，不是当前血量：若被当作 setter 探测，会把上限压成探针值 ε 或攻击值
+     * （clamp 型还会把当前血量一并钳到 ε）；被 L1 缓存后更会逐刀把上限递减改写。
+     * 名字命中即排除，宁可不探也不猜语义（无法证明是写血方法的 set*上限一律不调用）。
+     *
+     * @param rawName 方法名
+     * @return true = 上限/极限类方法，禁止进入 L1/L4 写血候选
+     */
+    public static boolean isHealthLimitMethodName(String rawName) {
+        if (rawName == null) return false;
+        String n = rawName.toLowerCase(java.util.Locale.ROOT);
+        if (n.contains("maxhealth") || n.contains("max_health") || n.contains("maximumhealth")
+            || n.contains("maximum_health") || n.contains("maxhp") || n.contains("max_hp")
+            || n.contains("healthmax") || n.contains("health_max")) {
+            return true;
+        }
+        if (n.contains("health") && (n.contains("max") || n.contains("limit") || n.contains("cap")
+            || n.contains("upper") || n.contains("ceiling") || n.contains("bound"))) {
+            return true;
+        }
+        return n.startsWith("setmax") || n.startsWith("setmin") || n.startsWith("setlimit")
+            || n.startsWith("setcap");
+    }
+
+    /**
+     * MAX_HEALTH 属性快照（v1.4.9.11 二次审验 AUD-01）：记录属性 base 与 modifier 列表，
+     * 供名字未命中上限词根/非 set 前缀的漏网写方法在运行时检出上限改写后统一还原，
+     * 不再依赖按名字猜 set 前缀调用 m(maxBefore)（混淆/任意命名方法同样可还原）。
+     */
+    public static final class MaxHealthBackup {
+        private final net.minecraft.world.entity.ai.attributes.AttributeInstance instance;
+        private final double base;
+        private final float value;
+        private final java.util.List<net.minecraft.world.entity.ai.attributes.AttributeModifier> modifiers;
+
+        private MaxHealthBackup(net.minecraft.world.entity.ai.attributes.AttributeInstance instance,
+                                double base, float value,
+                                java.util.List<net.minecraft.world.entity.ai.attributes.AttributeModifier> modifiers) {
+            this.instance = instance;
+            this.base = base;
+            this.value = value;
+            this.modifiers = modifiers;
+        }
+
+        public float value() {
+            return value;
+        }
+    }
+
+    /** 快照目标 MAX_HEALTH 属性当前值/base/modifier（读取失败返回 null——调用方仍读 getMaxHealth 判断）。 */
+    public static MaxHealthBackup backupMaxHealth(LivingEntity target) {
+        try {
+            net.minecraft.world.entity.ai.attributes.AttributeInstance inst =
+                target.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.MAX_HEALTH);
+            if (inst == null) return null;
+            return new MaxHealthBackup(inst, inst.getBaseValue(), target.getMaxHealth(),
+                new java.util.ArrayList<>(inst.getModifiers()));
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 还原 MAX_HEALTH 属性快照：先校准 modifier 集合（删除探测期间新增/改值的，补回被删/被改的），
+     *  再恢复 base 值；任何反射/属性异常静默（不阻断写引擎主流程）。 */
+    public static void restoreMaxHealth(LivingEntity target, MaxHealthBackup backup) {
+        if (backup == null) return;
+        try {
+            net.minecraft.world.entity.ai.attributes.AttributeInstance inst = backup.instance;
+            java.util.Map<java.util.UUID, net.minecraft.world.entity.ai.attributes.AttributeModifier> want =
+                new java.util.HashMap<>();
+            for (var am : backup.modifiers) want.put(am.getId(), am);
+            java.util.Map<java.util.UUID, net.minecraft.world.entity.ai.attributes.AttributeModifier> cur =
+                new java.util.HashMap<>();
+            for (var am : new java.util.ArrayList<>(inst.getModifiers())) cur.put(am.getId(), am);
+            for (var e : cur.entrySet()) {
+                var w = want.get(e.getKey());
+                if (w == null || !sameAttributeModifier(w, e.getValue())) {
+                    try {
+                        inst.removeModifier(e.getKey());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            for (var e : want.entrySet()) {
+                var c = cur.get(e.getKey());
+                if (c == null || !sameAttributeModifier(c, e.getValue())) {
+                    try {
+                        inst.removeModifier(e.getKey());
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        inst.addTransientModifier(e.getValue());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (Double.compare(inst.getBaseValue(), backup.base) != 0) {
+                inst.setBaseValue(backup.base);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean sameAttributeModifier(
+            net.minecraft.world.entity.ai.attributes.AttributeModifier a,
+            net.minecraft.world.entity.ai.attributes.AttributeModifier b) {
+        return a.getId().equals(b.getId()) && Double.compare(a.getAmount(), b.getAmount()) == 0
+            && a.getOperation() == b.getOperation();
+    }
+
+    /**
      * 通用层直写：方法扫描 + 验证闭环。
      * <p>
      * 针对"覆写 getHealth/setHealth + 自建存储"的模组 Boss（血量不在 SynchedEntityData）：
@@ -715,6 +828,9 @@ public class HealthUtil {
      * 调用后验证 {@link #getEffectiveHealth} 是否变为目标值——生效即命中。
      * 验证闭环天然避开诱饵方法（调用无效果的自然失败，如 RevelationFix 的 Idiot 空方法）。
      * 只扫自身声明方法，排除父类原版方法（不会命中原版 setHealth/setSpeed 等）。
+     * 审查修 v1.4.9.11（N-01）：候选闸排除 {@link #isHealthLimitMethodName} 上限类方法
+     * （setMaxHealth(float) 等）并限制返回类型（void/boolean/数值）；调用后若 MAX_HEALTH
+     * 被改写也不得作为写血 setter 缓存（不把上限方法当 setter 逐刀写）。
      *
      * @return true 表示命中并写入成功
      */
@@ -733,7 +849,26 @@ public class HealthUtil {
         float driftTol = ProbeScales.driftTolerance(ProbeScales.epsilon(target.getHealth()));
         if (cached != null) {
             try {
+                float maxBefore = target.getMaxHealth();
+                float healthBefore = target.getHealth();
+                MaxHealthBackup maxBackup = backupMaxHealth(target);
                 cached.invoke(target, health);
+                float maxAfter = target.getMaxHealth();
+                if (maxChangedByProbe(maxBefore, maxAfter)) {
+                    // 二次审验 AUD-01：缓存命中的方法运行时改写上限也必须还原并拒绝（不能留在探针值）
+                    restoreMaxHealth(target, maxBackup);
+                    try {
+                        if (Math.abs(getEffectiveHealth(target) - healthBefore) > driftTol) {
+                            setHealthDirect(target, healthBefore);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    DebugLog.probe("[通用直写] 缓存方法运行时改写上限，已还原并拒绝 {}（MAX_HEALTH {} → {}）",
+                        cached.getName(), maxBefore, maxAfter);
+                    GENERIC_WRITE_CACHE.remove(targetClass);
+                    GENERIC_NO_HIT.add(targetClass);
+                    return false;
+                }
                 if (Math.abs(getEffectiveHealth(target) - health) < driftTol) {
                     return true;
                 }
@@ -745,16 +880,42 @@ public class HealthUtil {
         for (java.lang.reflect.Method m : targetClass.getDeclaredMethods()) {
             Class<?>[] p = m.getParameterTypes();
             if (p.length != 1 || p[0] != float.class) continue;
-            if (!m.getName().toLowerCase().contains("health")) continue;
+            String lowerName = m.getName().toLowerCase(java.util.Locale.ROOT);
+            if (!lowerName.contains("health")) continue;
+            if (isHealthLimitMethodName(lowerName)) continue;
             if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+            Class<?> ret = m.getReturnType();
+            if (ret != void.class && ret != boolean.class && !Number.class.isAssignableFrom(ret)
+                && ret != int.class && ret != long.class && ret != float.class && ret != double.class) {
+                continue;
+            }
             try {
                 m.setAccessible(true);
+                float maxBefore = target.getMaxHealth();
+                float healthBefore = target.getHealth();
+                MaxHealthBackup maxBackup = backupMaxHealth(target);
                 m.invoke(target, health);
-                if (Math.abs(getEffectiveHealth(target) - health) < driftTol) {
+                float maxAfter = target.getMaxHealth();
+                boolean maxChanged = maxChangedByProbe(maxBefore, maxAfter);
+                if (!maxChanged && Math.abs(getEffectiveHealth(target) - health) < driftTol) {
                     DebugLog.probe("[通用直写] 命中 {}: {} → {}", m.getName(), target, health);
                     GENERIC_WRITE_CACHE.put(targetClass, m);
                     GENERIC_NO_HIT.remove(targetClass);
                     return true;
+                }
+                if (maxChanged) {
+                    // 二次审验 AUD-01：还原被改写上限与被钳制的血量后再拒绝整类（负缓存防重试）
+                    restoreMaxHealth(target, maxBackup);
+                    try {
+                        if (Math.abs(getEffectiveHealth(target) - healthBefore) > driftTol) {
+                            setHealthDirect(target, healthBefore);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    DebugLog.probe("[通用直写] 拒绝上限类方法 {} 并已还原（MAX_HEALTH {} → {}）",
+                        m.getName(), maxBefore, maxAfter);
+                    GENERIC_NO_HIT.add(targetClass);
+                    return false;
                 }
             } catch (Exception ignored) {
                 // 调用失败（访问控制/类型不符）→ 继续下一候选
@@ -762,6 +923,11 @@ public class HealthUtil {
         }
         GENERIC_NO_HIT.add(targetClass);
         return false;
+    }
+
+    /** 上限改写判定（相对容差；与 L4 同口径）。 */
+    private static boolean maxChangedByProbe(float before, float after) {
+        return Math.abs(after - before) > 1.0E-3F * Math.max(1.0F, Math.max(Math.abs(before), Math.abs(after)));
     }
 
     /** 通用层直写的方法缓存：实体类 → 命中的 (F)V Health 写入方法（验证闭环筛选）。 */
@@ -840,16 +1006,22 @@ public class HealthUtil {
      * {@code steps = [entityData 字段, 槽 id]}——与 {@link #CAP_WRITE_CACHE} 中
      * 槽插针命中的 WritePath 同构，MultiStoreWriter 按统一形态读写两种通路。
      */
-    public record GraphWritePath(Field field, java.util.List<Object> steps, boolean reverse) {
+    public record GraphWritePath(Field field, java.util.List<Object> steps, boolean reverse,
+                                 boolean bitPacked, float scale) {
+        /** 值语义通路（普通 float / DataItem.value）。 */
+        public GraphWritePath(Field field, java.util.List<Object> steps, boolean reverse) {
+            this(field, steps, reverse, false, 1.0F);
+        }
     }
 
     /** v1.4.3 多存储：抓当前实例单分量插针缓存通路快照（无缓存返回 null）。
-     *  v1.4.8：位打包通路不外借——MultiStoreWriter 的合成读数语义按值运算，对位打包
-     *  字段做值换算会写错位型；位打包通路留在单分量缓存快路径内自洽读写。 */
+     *  审查修 v1.4.9.11（P2-02）：位打包通路一并外借——GraphWritePath 携带 bitPacked/scale，
+     *  read/writeGraphPath 按低 32 位位型换算并保留 long 高 32 位（旧版排除使位打包 A/B
+     *  永远无法参与多存储分配，且单分量失败后写入无法被 upgrade 还原）。 */
     public static GraphWritePath getCachedGraphPath(LivingEntity target) {
         WritePath p = CAP_WRITE_CACHE.get(target);
-        if (p == null || p.bitPacked) return null;
-        return new GraphWritePath(p.field, new java.util.ArrayList<>(p.steps), p.reverse);
+        if (p == null) return null;
+        return new GraphWritePath(p.field, new java.util.ArrayList<>(p.steps), p.reverse, p.bitPacked, p.scale);
     }
 
     /** v1.4.3 多存储：丢弃当前实例单分量插针缓存（双分量通路接管 / 单分量缓存不可信时调用）。 */
@@ -876,6 +1048,11 @@ public class HealthUtil {
         try {
             Object owner = resolvePath(root, path.steps(), 0);
             if (owner == null) return null;
+            if (path.bitPacked()) {
+                // 位打包字段：解码值与字段刻度 scale 换算回读数刻度（审查修 v1.4.9.11 P2-02）
+                float decoded = Float.intBitsToFloat((int) bitsGet(owner, path.field()));
+                return decoded / path.scale();
+            }
             Object v = path.field().get(owner);
             return v instanceof Number n ? n.floatValue() : null;
         } catch (Exception e) {
@@ -889,6 +1066,13 @@ public class HealthUtil {
         try {
             Object owner = resolvePath(root, path.steps(), 0);
             if (owner == null) return false;
+            if (path.bitPacked()) {
+                // 位打包字段：按 scale 换算写入低 32 位，保留 long 高 32 位（审查修 v1.4.9.11 P2-01/P2-02）
+                long curBits = bitsGet(owner, path.field());
+                bitsSet(owner, path.field(), (curBits & 0xFFFFFFFF00000000L)
+                    | (Float.floatToRawIntBits(value * path.scale()) & 0xFFFFFFFFL));
+                return true;
+            }
             Class<?> ft = path.field().getType();
             if (ft == Object.class || ft == Float.class) {
                 path.field().set(owner, value);
@@ -1115,11 +1299,15 @@ public class HealthUtil {
                 // 反向语义 max−reading 后，写值沿用 ref 变成 away+(away−targetValue) 双倍偏移，
                 // 泽林实测"一刀残两刀杀"）。反向语义正确公式：away_new = away + (reading − targetValue)。
                 float reading = target.getHealth();
+                // 审查修 v1.4.9.11（F-04）：写前字段快照——单分量写入验证失败且多存储无法接管
+                // （!enabled/位打包/反向/写零等）时据此撤销本次写入，不把部分写入留给 raw 放大成治疗
+                long bitsSnapshot = 0L;
                 if (cached.bitPacked) {
                     // 位打包恒正向形态（probeBitsField 只产正向），写目标值位型
                     // （E2.5 复查补：按 scale 换算到字段刻度，漏乘会写错方向/量纲）
                     // 审查修 v1.4.9.10：long 位打包保留高 32 位（原掩码会把高位永久清零）
                     long curBits = bitsGet(owner, cached.field);
+                    bitsSnapshot = curBits;
                     bitsSet(owner, cached.field, (curBits & 0xFFFFFFFF00000000L)
                         | (Float.floatToRawIntBits(targetValue * cached.scale) & 0xFFFFFFFFL));
                 } else if (cft == Object.class || cft == Float.class) {
@@ -1141,6 +1329,11 @@ public class HealthUtil {
                 if (MultiStoreWriter.upgrade(target, targetValue, reading)) {
                     return LayerOutcome.PROBE_HIT;
                 }
+                // 升级失败：还原单分量字段到写前值（upgrade 内部已按写前 A 还原的路径同值无害）
+                try {
+                    restoreCachedWritePathValue(owner, cached, cft, cur, bitsSnapshot);
+                } catch (Exception ignored) {
+                }
                 CAP_WRITE_CACHE.remove(target);
                 BloodWriteEngine.onPositiveCacheDrift();
                 return probeFresh(target, targetValue);
@@ -1154,6 +1347,18 @@ public class HealthUtil {
         return probeFresh(target, targetValue);
     }
 
+    /** 还原 CAP_WRITE_CACHE 快路径的单分量写入（位打包按完整位型快照还原，保留高 32 位）。 */
+    private static void restoreCachedWritePathValue(Object owner, WritePath cached, Class<?> cft,
+                                                    float valueBefore, long bitsSnapshot) throws IllegalAccessException {
+        if (cached.bitPacked) {
+            bitsSet(owner, cached.field, bitsSnapshot);
+        } else if (cft == Object.class || cft == Float.class) {
+            cached.field.set(owner, valueBefore);
+        } else {
+            cached.field.setFloat(owner, valueBefore);
+        }
+    }
+
     /**
      * v1.4.8 存储情报定向插针：GateAnalyzer ASM 分析（getHealth 覆写读链的
      * {@code intBitsToFloat} 通道消费）产出的<b>位打包</b>字段定向探测——命中直接写目标值
@@ -1162,13 +1367,13 @@ public class HealthUtil {
      * 情报无法表达，归全图 E1/E2）。探测判据与 probeBitsField 完全一致（联动验证闭环）。
      */
     private static boolean probeStorageIntel(LivingEntity target, float targetValue) {
+        LAST_GRAPH_HIT.remove();
         try {
             com.ayin90723.adventure_power.util.probe.gate.GateAnalyzer.HealthStorageIntel intel =
                 com.ayin90723.adventure_power.util.probe.gate.GateAnalyzer.analyzeHealthStorage(target.getClass());
             if (intel.fields().isEmpty()) return false;
             float currentHealth = target.getHealth();
             float eps = ProbeScales.epsilon(currentHealth);
-            float gateTol = ProbeScales.gateTolerance(currentHealth);
             float verifyTh = ProbeScales.verifyThreshold(eps);
             float driftTol = ProbeScales.driftTolerance(eps);
             for (com.ayin90723.adventure_power.util.probe.gate.GateAnalyzer.StorageField sf : intel.fields()) {
@@ -1182,7 +1387,7 @@ public class HealthUtil {
                 }
                 Object owner = sf.staticField() ? null : target;
                 float hit = probeBitsField(target, owner, f, targetValue, new java.util.ArrayList<>(),
-                    currentHealth, eps, gateTol, verifyTh, driftTol);
+                    currentHealth, currentHealth, eps, verifyTh, driftTol);
                 if (hit >= 0.0F) {
                     DebugLog.probe("[插针] 存储情报定向命中(位打包): {}#{}", sf.declaring().getSimpleName(), sf.name());
                     return true;
@@ -1210,6 +1415,9 @@ public class HealthUtil {
         // 门禁：DataItem 扰动后 getHealth 联动 = 正常实体（getHealth 真读槽 9），
         // DataItem 直写足够且更高效，不插针。门禁仅为性能优化，安全性仍由验证闭环保证。
         if (probeDataItemLinked(target)) {
+            // 审查修 v1.4.9.11（F-04/ENG-01）：锚点写前的主槽 A 原始值快照（升级失败/!enabled 撤销用）。
+            // 旧实现把"升级入口里读到的 A"当写前值，实际那是锚点写后的 writeValue。
+            float mainBefore = getHealthDirect(target);
             setAllHealthLikeRaw(target, targetValue);
             // 写后验证（v1.4.2-fix 补）：门禁"部分联动"型 Boss（getHealth = 原版槽 + 自定义槽
             // 合成——原版槽只是分量，如双槽合成血）直通道只写原版槽分量，合成读数 ≠ 目标值；
@@ -1222,10 +1430,11 @@ public class HealthUtil {
                 after, targetValue);
             // v1.4.3 多存储升级：原版主槽即分量 A（直通道已写 targetValue），差值推断 B
             // 分配双写；失败继续回落槽插针/对象图
-            if (MultiStoreWriter.upgradePrimarySlot(target, targetValue, readingBefore, after)) {
+            if (MultiStoreWriter.upgradePrimarySlot(target, targetValue, readingBefore, after, mainBefore)) {
                 return LayerOutcome.PROBE_HIT;
             }
         }
+        LAST_GRAPH_HIT.remove();
         // v1.4.8 存储情报定向插针：GateAnalyzer 对 getHealth 覆写读链的 ASM 分析产出
         // 位打包字段情报（intBitsToFloat 通道消费），先于全图盲扫定向探测——宿主为
         // target 实例字段 / null 静态字段的位打包直存型在此终结；容器条目型（宿主在
@@ -1254,17 +1463,26 @@ public class HealthUtil {
     /**
      * v1.4.3 多存储防线：单分量插针命中写入后的合成读数验证。读数不到位（合成血 Boss
      * 写单分量 = "错误成功"）时走多存储升级（分量 A = 刚命中的单分量通路）；升级失败
-     * 丢弃单分量缓存（否则下次缓存快路径重复错误成功）并返回 false 放行后续层——
-     * 部分写入状态（读数已降 damage、B 分量未动）方向无害，由 L3/L4/raw 续接。
+     * 撤销本次单分量写入（按命中快照写回精确写前值——审查修 v1.4.9.11 F-04：多存储失败
+     * 时保留单分量写入会让 {@code D < B} 的合成读数反升=治疗），丢弃单分量缓存（否则下次
+     * 缓存快路径重复错误成功）并返回 false 放行后续层，由 L3/L4/raw 续接。
      */
     private static boolean verifyCompositeAfterSingleWrite(LivingEntity target, float targetValue,
                                                             float readingBefore) {
         float after = getEffectiveHealth(target);
         if (Math.abs(after - targetValue) <= ProbeScales.driftTolerance(ProbeScales.epsilon(targetValue))) {
+            LAST_GRAPH_HIT.remove();
             return true;
         }
         if (MultiStoreWriter.upgrade(target, targetValue, readingBefore)) {
+            LAST_GRAPH_HIT.remove();
             return true;
+        }
+        // 审查修 v1.4.9.11（F-04/ENG-01）：升级失败（含 !enabled、位打包/反向不接管形态）必须
+        // 撤销本次单分量写入——按命中快照写回精确写前值；否则 D<B 时合成读数被抬高（治疗）。
+        GraphFieldHit hit = takeLastGraphHit();
+        if (hit != null && !hit.rollback(target)) {
+            DebugLog.probe("[多存储] 单分量写入撤销失败：{}", hit.describe());
         }
         CAP_WRITE_CACHE.remove(target);
         return false;
@@ -1338,6 +1556,8 @@ public class HealthUtil {
                     // 退化成"每刀重探+每刀清封存"）
                     steps.add(ENTITY_DATA_ITEMS_FIELD);
                     steps.add(key);
+                    LAST_GRAPH_HIT.set(new GraphFieldHit(DATA_ITEM_VALUE_FIELD,
+                        weakEntitySteps(steps), isReverse, false, 1.0F, orig, 0L));
                     CAP_WRITE_CACHE.put(target, new WritePath(DATA_ITEM_VALUE_FIELD, steps, isReverse));
                     DebugLog.probe("[插针] DataItem槽命中(形态={}) key={} 原值={} → {}",
                         isReverse ? "反向承伤" : "正向血量", key, orig, writeVal);
@@ -1348,6 +1568,93 @@ public class HealthUtil {
             DebugLog.probe("[插针] DataItem 槽插针异常: {}", e.toString());
         }
         return false;
+    }
+
+    /**
+     * 最近一次 probeGraphFull / 槽插针命中登记的写前快照（ThreadLocal；入口清空、命中登记、
+     * 需要方 take 取走）。用途：MultiStoreWriter.writeSecondary 命中第二分量 B 后接管通路或
+     * 还原写入——不再依赖 CAP_WRITE_CACHE（实体 key 路径命中不入缓存；位打包/反向通路也无法
+     * 用 GraphWritePath 表达），也供 verifyCompositeAfterSingleWrite 在升级失败时撤销单分量写。
+     */
+    private static final ThreadLocal<GraphFieldHit> LAST_GRAPH_HIT = new ThreadLocal<>();
+
+    /**
+     * 单字段命中快照：字段 + 从实体根到宿主的步骤链（实体 key 已弱引用化，可安全进入
+     * MultiStoreWriter.PATHS 的弱值）+ 写前原值（值语义 float / 位打包完整位型）。
+     * 捕获时机是探针命中、写入 targetValue 之前。
+     */
+    public static final class GraphFieldHit {
+        private final Field field;
+        private final java.util.List<Object> steps;
+        private final boolean reverse;
+        private final boolean bitPacked;
+        private final float scale;
+        private final float origValue;
+        private final long origBits;
+
+        GraphFieldHit(Field field, java.util.List<Object> steps, boolean reverse, boolean bitPacked,
+                      float scale, float origValue, long origBits) {
+            this.field = field;
+            this.steps = steps;
+            this.reverse = reverse;
+            this.bitPacked = bitPacked;
+            this.scale = scale;
+            this.origValue = origValue;
+            this.origBits = origBits;
+        }
+
+        /** true = 正向值语义（普通 float 或位打包正向，均可交给 MultiStoreWriter 作为 GraphWritePath 长期读写）。 */
+        public boolean isForwardValue() {
+            return !reverse;
+        }
+
+        /** 交接给 MultiStoreWriter 的值语义通路（不可接管形态返回 null）。steps 已弱引用化。 */
+        public GraphWritePath asGraphWritePath() {
+            if (!isForwardValue()) return null;
+            return new GraphWritePath(field, new java.util.ArrayList<>(steps), false, bitPacked, scale);
+        }
+
+        /** 把命中字段写回命中前原值（位打包按完整位型还原，保留高 32 位）。 */
+        public boolean rollback(LivingEntity root) {
+            try {
+                Object owner = resolvePath(root, steps, 0);
+                if (owner == null) return false;
+                if (bitPacked) {
+                    bitsSet(owner, field, origBits);
+                } else {
+                    Class<?> ft = field.getType();
+                    if (ft == Object.class || ft == Float.class) {
+                        field.set(owner, origValue);
+                    } else {
+                        field.setFloat(owner, origValue);
+                    }
+                }
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        public String describe() {
+            return field.getDeclaringClass().getSimpleName() + "#" + field.getName()
+                + (bitPacked ? "（位打包 x" + scale + "）" : reverse ? "（反向承伤）" : "");
+        }
+    }
+
+    /** 取走最近一次命中快照（无则 null）。 */
+    public static GraphFieldHit takeLastGraphHit() {
+        GraphFieldHit hit = LAST_GRAPH_HIT.get();
+        LAST_GRAPH_HIT.remove();
+        return hit;
+    }
+
+    /** 路径 steps 的实体强引用弱引用化副本（GraphFieldHit 用；与 WritePath 构造器同纪律）。 */
+    private static java.util.List<Object> weakEntitySteps(java.util.List<Object> path) {
+        java.util.List<Object> out = new java.util.ArrayList<>(path.size());
+        for (Object step : path) {
+            out.add(step instanceof Entity ? new java.lang.ref.WeakReference<>(step) : step);
+        }
+        return out;
     }
 
     /**
@@ -1367,6 +1674,7 @@ public class HealthUtil {
      * {@code getHealth()} 合成读数为准（写 B 探针 → 合成读数联动）。
      */
     public static boolean probeGraphFull(LivingEntity target, float targetValue, boolean relaxed, Float refOverride) {
+        LAST_GRAPH_HIT.remove();
         // 超预算封存类：直接跳过全图（WritePath 快路径不受影响；级联失效时清空重试）。
         // 中等项修复（子代理审查）：relaxed（封存前放宽补探）不受封存拦截——补探语义本就是
         // 放宽约束的最后一轮尝试，若仍超预算中止则封存已存在，语义自洽
@@ -1456,21 +1764,27 @@ public class HealthUtil {
 
     private static float probeBitsField(LivingEntity target, Object obj, java.lang.reflect.Field f,
                                         float targetValue, java.util.List<Object> path,
-                                        float currentHealth, float eps, float gateTol,
+                                        float currentHealth, float gateRef, float eps,
                                         float verifyTh, float driftTol) {
         try {
             f.setAccessible(true);
             long origBits = bitsGet(obj, f);
             float decoded = Float.intBitsToFloat((int) origBits);
             if (!Float.isFinite(decoded) || decoded <= 0.0F) return -1.0F;
+            // 审查修 v1.4.9.11（P2-02/ENG-03）：值闸参照与容差统一按 gateRef 计算——
+            // override 模式（多存储找第二分量 B）gateRef=bCur 而非合成总读数 currentHealth；
+            // 探针方向/指向验证仍以 currentHealth（合成读数）为准（见下方判据）
+            float gateTol = ProbeScales.gateTolerance(gateRef);
             // E2.5 倍率值闸+探针（复查修 P3：候选不短路——低血量段 gateTol 绝对下限主导时
             // scale=1 会先误配真倍率字段，探针失败 continue 下一候选可恢复，失败方向本就安全）
             for (float scale : BIT_SCALE_CANDIDATES) {
-                float refScaled = currentHealth * scale;
+                float refScaled = gateRef * scale;
                 if (refScaled <= 0.0F || Math.abs(decoded - refScaled) > gateTol * scale) continue;
                 // 探针扰动按字段刻度换算：读数降 eps ⇔ 字段（位型数值）降 eps×scale
                 float probeStep = eps * scale;
-                long probeBits = Float.floatToRawIntBits(decoded - probeStep) & 0xFFFFFFFFL;
+                // 审查修 v1.4.9.11（P2-01/HLT-04）：探针瞬态写也保留 long 高 32 位（原掩码把高位清零）
+                long probeBits = (origBits & 0xFFFFFFFF00000000L)
+                    | (Float.floatToRawIntBits(decoded - probeStep) & 0xFFFFFFFFL);
                 float before = target.getHealth();
                 bitsSet(obj, f, probeBits);
                 float after;
@@ -1485,6 +1799,7 @@ public class HealthUtil {
                 // 审查修 v1.4.9.10：保留 long 高 32 位（origBits 为探测前快照）
                 bitsSet(obj, f, (origBits & 0xFFFFFFFF00000000L)
                     | (Float.floatToRawIntBits(targetValue * scale) & 0xFFFFFFFFL));
+                LAST_GRAPH_HIT.set(new GraphFieldHit(f, weakEntitySteps(path), false, true, scale, decoded, origBits));
                 if (!pathHasEntityKey(path, target)) {
                     CAP_WRITE_CACHE.put(target, new WritePath(f, new java.util.ArrayList<>(path), false, true, scale));
                 }
@@ -1595,7 +1910,7 @@ public class HealthUtil {
                 if (bitsTyped) {
                     // v1.4.8 E2：位打包形态（int/long 位型存血）——独立探测路径
                     float bitsHit = probeBitsField(target, obj, f, targetValue, path,
-                        currentHealth, eps, gateTol, verifyTh, driftTol);
+                        currentHealth, ref, eps, verifyTh, driftTol);
                     if (bitsHit >= 0.0F) return bitsHit;
                     continue;
                 }
@@ -1640,9 +1955,13 @@ public class HealthUtil {
                     }
                     // 判据①：写入前后 getHealth 必须真实变化（防"恒定读数 + 碰巧≈血量"的无关字段误判）
                     if (Math.abs(after - before) < verifyTh) continue;
-                    // 判据②：变化量必须指向测试值（真血字段特征）
-                    //   正向：after ≈ orig−ε；反向：血量=reading−（新增累计 ε）→ after ≈ reading−ε
-                    float expected = isReverse ? currentHealth - eps : orig - eps;
+                    // 判据②：变化量必须指向测试值（真血字段特征，总读数变化口径）
+                    // 审查修 v1.4.9.11（F-03/DIF-03/HLT-02）：正向探针写 orig−ε 使合成读数降 ε，
+                    //   故 after ≈ currentHealth + (probeVal − orig) = currentHealth − ε；override 模式
+                    //   下 currentHealth 是 A 已写 writeValue 后的合成总读数，旧判据 orig−ε 会化为
+                    //   |writeValue| ≤ driftTol 而拒绝所有非致死 B 字段。反向探针加累计 ε 同样使
+                    //   总读数降 ε → 统一以 currentHealth − ε 为指向值。
+                    float expected = isReverse ? currentHealth - eps : currentHealth + (probeVal - orig);
                     if (Math.abs(after - expected) <= driftTol) {
                         // 命中：写入目标值并缓存通路（字段 + 实体→宿主路径链，按实例弱 key）
                         //   反向字段的目标值换算：累计 = 原累计 +（读数 − 目标血量）
@@ -1659,6 +1978,7 @@ public class HealthUtil {
                         if (!pathHasEntityKey(path, target)) {
                             CAP_WRITE_CACHE.put(target, new WritePath(f, new java.util.ArrayList<>(path), isReverse));
                         }
+                        LAST_GRAPH_HIT.set(new GraphFieldHit(f, weakEntitySteps(path), isReverse, false, 1.0F, orig, 0L));
                         DebugLog.probe("[插针] 字段命中(形态={}): {}#{} 原值={} → {}",
                             isReverse ? "反向承伤" : "正向血量", cls.getSimpleName(), f.getName(), orig, writeVal);
                         return orig;
@@ -1766,7 +2086,10 @@ public class HealthUtil {
      *       写入原版 + 所有扫描到的自定义血量 key</li>
      *   <li><b>值匹配兜底</b>：遍历所有 DataItem，找到值约等于快照值
      *       的条目（即步骤② 未覆盖的遗漏血量条目），直接写入目标值。
-     *       匹配阈值 0.01，支持 Float/Double/Integer 三种类型</li>
+     *       匹配容差按量纲派生：Float/Double 用
+     *       {@code driftTolerance(epsilon(max(healthBefore, 1.0)))}（不变量⑦，
+     *       约 max(1.0, ulp×4) 而非裸 0.01）；Integer 型用固定 ±1；
+     *       支持 Float/Double/Integer 三种类型（审查修 v1.4.9.11 HLT-12 同步文档）</li>
      * </ol>
      * <p>
      * 步骤② 写入后已知 key 的值已变为目标值，自然从步骤③ 的匹配池中消失。
@@ -1838,6 +2161,67 @@ public class HealthUtil {
         } catch (IllegalAccessException | ClassCastException e) {
             warnReflectFailure(e);
         }
+    }
+
+    /**
+     * 引擎 raw 显示层兜底专用（审查修 v1.4.9.11 F-04）：原始直写后若合成读数不降反升，
+     * 判定为多存储合成血只写了主槽 A（D &lt; B 时 A 被抬到 {@code writingValue} 使总读数
+     * 反升=治疗）→ 把本次 raw 改动的全部 DataItem 还原为写前快照并返回 false。
+     * <p>
+     * 仅非 Player 目标生效（Player 的 raw 写入是内部修复/自愈语义，不存在合成血 Boss 形态）。
+     *
+     * @param target 攻击侧目标
+     * @param health 期望写入值（降向：磨血/处决）
+     * @return true = raw 写入生效（读数未反升）；false = 已撤销（读数反升，避免治疗）
+     */
+    public static boolean setAllHealthLikeRawGuarded(LivingEntity target, float health) {
+        if (target instanceof Player || ENTITY_DATA_ITEMS_FIELD == null || DATA_ITEM_VALUE_FIELD == null) {
+            setAllHealthLikeRaw(target, health);
+            return true;
+        }
+        float readingBefore = getEffectiveHealth(target);
+        float eps = ProbeScales.epsilon(Math.max(Math.abs(readingBefore), 1.0F));
+        float driftTol = ProbeScales.driftTolerance(eps);
+        float directBefore = getHealthDirect(target);
+        Map<Integer, Object> items = null;
+        Map<Object, Object> snapshots = new java.util.IdentityHashMap<>();
+        try {
+            @SuppressWarnings("unchecked")
+            Map<Integer, Object> raw = (Map<Integer, Object>) ENTITY_DATA_ITEMS_FIELD.get(target.getEntityData());
+            items = raw;
+            if (items != null) {
+                for (Object item : items.values()) {
+                    if (item == null) continue;
+                    try {
+                        snapshots.put(item, DATA_ITEM_VALUE_FIELD.get(item));
+                    } catch (IllegalAccessException ignored) {
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            items = null;
+        }
+        setAllHealthLikeRaw(target, health);
+        float readingAfter = getEffectiveHealth(target);
+        if (readingAfter <= readingBefore + driftTol) {
+            return true;
+        }
+        // 读数反升：撤销 raw 对 DataItem 的改写（全量写回同值无害）
+        if (items != null) {
+            for (Object item : items.values()) {
+                if (item == null || !snapshots.containsKey(item)) continue;
+                try {
+                    DATA_ITEM_VALUE_FIELD.set(item, snapshots.get(item));
+                } catch (IllegalAccessException ignored) {
+                }
+            }
+        }
+        if (Math.abs(getHealthDirect(target) - directBefore) > driftTol) {
+            setHealthDirect(target, directBefore);
+        }
+        DebugLog.probe("[raw兜底] {} 合成读数反升（{} → {}，写值 {}），已撤销 raw 写入避免治疗",
+            target.getClass().getSimpleName(), readingBefore, readingAfter, health);
+        return false;
     }
 
     /**
@@ -2138,6 +2522,10 @@ public class HealthUtil {
     private static final Method ESS_GET_SECTION;
     private static final Field ETL_ACTIVE;
     private static final Field ETL_PASSIVE;
+    /** EntityTickList.iterated（f_156905_）：非 null 即处于 forEach 迭代窗口（直接改 active/passive 会破坏迭代器）。 */
+    private static final Field ETL_ITERATED;
+    /** EntityTickList.remove(Entity)（SRG m_156912_）：走 ensureActiveIsNotIterated 的迭代安全移除路径。 */
+    private static final Method ETL_REMOVE;
 
 
     static {
@@ -2145,7 +2533,8 @@ public class HealthUtil {
         Field bi = null, bu = null;
         Field cmm = null, ci = null, cb = null;
         Method gs = null;
-        Field ea = null, ep = null;
+        Field ea = null, ep = null, ei = null;
+        Method erm = null;
         try {
             Class<?> esmClz = Class.forName("net.minecraft.world.level.entity.PersistentEntitySectionManager");
             elu = reflectField(esmClz, "f_157494_", "visibleEntityStorage");
@@ -2169,6 +2558,8 @@ public class HealthUtil {
             Class<?> etlClz = Class.forName("net.minecraft.world.level.entity.EntityTickList");
             ea = reflectField(etlClz, "f_156903_", "active");
             ep = reflectField(etlClz, "f_156904_", "passive");
+            ei = reflectField(etlClz, "f_156905_", "iterated");
+            erm = reflectMethod(etlClz, "m_156912_", "remove", Entity.class);
 
         } catch (ClassNotFoundException e) {
             LOGGER.error("[HealthUtil] 内部类反射初始化失败，eradicateFromWorld 将不可用", e);
@@ -2184,6 +2575,8 @@ public class HealthUtil {
         ESS_GET_SECTION = gs;
         ETL_ACTIVE = ea;
         ETL_PASSIVE = ep;
+        ETL_ITERATED = ei;
+        ETL_REMOVE = erm;
     }
 
     /**
@@ -2323,45 +2716,61 @@ public class HealthUtil {
                 }
             }
 
-            // ④ EntityTickList — 直拿内部 active(Int2ObjectMap)/passive(List)，绕过 Mixin 拦截
-            // v1.4.0 时序约束注释：从 EntityTickList 移除须避开 ServerLevel.tick 的
-            // entityTickList.forEach 迭代窗口（迭代中修改抛 CME）。当前调用链（影杀斩杀经
-            // 玩家 doTick/connection 阶段触发）恰好避开 levels 阶段的实体迭代；若未来调用
-            // 时机改变（如从 tick 事件内触发），此处会 CME——catch 已兜底降级为"该容器未清理"，
-            // 由 ⑤⑥ 与 tick 自检兜底，不会崩溃
+            // ④ EntityTickList — 走公开 remove(Entity)（SRG m_156912_）的迭代安全路径：
+            // ensureActiveIsNotIterated 在迭代窗口把 active 搬到 passive 并交换字段，迭代器继续
+            // 遍历旧表、删除落在新 active 上——不会像直接改 active/passive 那样让 fastutil
+            // 迭代器 next 返回 null（ServerLevel.tick 的 entity.isRemoved() NPE）或漏/重 tick。
+            // 审查修 v1.4.9.11（P2-09/HLT-07）：禁止再直接删 active/passive（旧注释误以为会抛
+            // CME 且被 catch 兜住，实际是静默破坏迭代器）。
             if (SL_ENTITY_TICK_LIST != null) {
                 try {
                     Object tickList = SL_ENTITY_TICK_LIST.get(sl);
                     if (tickList != null) {
-                        if (ETL_ACTIVE != null) {
+                        boolean removed = false;
+                        if (ETL_REMOVE != null) {
                             try {
-                                Object active = ETL_ACTIVE.get(tickList);
-                                // active 实际是 Int2ObjectMap<Entity>，不是 List
-                                if (active instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap) {
-                                    ((it.unimi.dsi.fastutil.ints.Int2ObjectMap<?>) active).remove(entityId);
-                                } else if (active instanceof List) {
-                                    ((List<?>) active).remove(target);
-                                }
-                            } catch (IllegalAccessException ignored) {}
+                                ETL_REMOVE.invoke(tickList, target);
+                                removed = true;
+                            } catch (Exception e) {
+                                LOGGER.warn("[HealthUtil] eradicateFromWorld ④ EntityTickList.remove 反射调用失败，"
+                                    + "尝试非迭代窗口降级清理", e);
+                            }
                         }
-                        if (ETL_PASSIVE != null) {
-                            try {
-                                Object passive = ETL_PASSIVE.get(tickList);
-                                // 审查修 P3：passive 与 active 同为 Int2ObjectMap<Entity>
-                                //（javap 实证 EntityTickList 三字段 active/iterated/passive 均为
-                                // it.unimi.dsi.fastutil.ints.Int2ObjectMap）——原实现只判 List 分支
-                                // 恒假 = 漏清 + 死代码。与上方 active 分支同款处理
-                                if (passive instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap) {
-                                    ((it.unimi.dsi.fastutil.ints.Int2ObjectMap<?>) passive).remove(entityId);
-                                } else if (passive instanceof List) {
-                                    ((List<?>) passive).remove(target);
+                        if (!removed) {
+                            Object iterated = ETL_ITERATED != null ? ETL_ITERATED.get(tickList) : null;
+                            if (iterated != null) {
+                                // 正在 ServerLevel.tick 的 forEach 迭代窗口：直接改 active/passive 会破坏
+                                // fastutil 迭代器（next() 返回 null/槽位搬移）→ 本轮不清理，由 ⑤⑥ 与
+                                // 实体自身 removal 流程/下轮兜底，安全优先于一次清干净
+                                LOGGER.warn("[HealthUtil] eradicateFromWorld ④ EntityTickList 正在迭代且 remove 方法不可用，"
+                                    + "跳过 tick 表清理（避免迭代 NPE/漏 tick），由 ⑤⑥ 兜底");
+                            } else {
+                                // 非迭代窗口降级：active/passive 直接删除（此时无迭代器在读，等价 remove）
+                                if (ETL_ACTIVE != null) {
+                                    try {
+                                        Object active = ETL_ACTIVE.get(tickList);
+                                        if (active instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap) {
+                                            ((it.unimi.dsi.fastutil.ints.Int2ObjectMap<?>) active).remove(entityId);
+                                        } else if (active instanceof List) {
+                                            ((List<?>) active).remove(target);
+                                        }
+                                    } catch (IllegalAccessException ignored) {}
                                 }
-                            } catch (IllegalAccessException ignored) {}
+                                if (ETL_PASSIVE != null) {
+                                    try {
+                                        Object passive = ETL_PASSIVE.get(tickList);
+                                        if (passive instanceof it.unimi.dsi.fastutil.ints.Int2ObjectMap) {
+                                            ((it.unimi.dsi.fastutil.ints.Int2ObjectMap<?>) passive).remove(entityId);
+                                        } else if (passive instanceof List) {
+                                            ((List<?>) passive).remove(target);
+                                        }
+                                    } catch (IllegalAccessException ignored) {}
+                                }
+                            }
                         }
                     }
                 } catch (Exception e) {
-                    // v1.4.0：④ 失败（含迭代窗口 CME）降级为"该容器未清理"，由 ⑤⑥ 与 tick 自检兜底
-                    LOGGER.warn("[HealthUtil] eradicateFromWorld ④ EntityTickList 清理失败（时序冲突？），"
+                    LOGGER.warn("[HealthUtil] eradicateFromWorld ④ EntityTickList 清理失败，"
                         + "由后续容器清理兜底", e);
                 }
             }

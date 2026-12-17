@@ -13,6 +13,8 @@ import net.minecraft.world.phys.Vec3;
  * 虚空踏步空中跳跃的共享施力逻辑。
  * <p>
  * 客户端预测与服务端权威<b>必须调用同一套 Y 公式</b>，否则两端 Y 速度不一致会产生顿挫。
+ * 参与客户端预测的力度参数以服务端随进度同步下发的权威值为准（{@link #applyServerConfig}，P2-40）；
+ * 尚未收到同步值（旧服务端/未同步）时才回退本地 TOML 配置。
  * </p>
  * <p>
  * 本类只负责「施加跳跃力」，不处理网络同步与跳数计数：
@@ -28,16 +30,49 @@ public final class VoidStepMovement {
 
     private VoidStepMovement() {}
 
+    /** 服务端 S2C 同步的权威跳跃力度倍率；NaN = 尚未同步（回退本地配置） */
+    private static volatile float syncedVoidStepPower = Float.NaN;
+    /** 服务端 S2C 同步的权威御风冲刺冲量；NaN = 尚未同步（回退本地配置） */
+    private static volatile double syncedAwakenVoidStepDash = Double.NaN;
+
+    /**
+     * 客户端应用服务端随进度同步下发的权威配置值（P2-40；由 {@code ClientPacketActions} 调用）。
+     * 非有限/非法值按缺失处理（回退本地配置）；服务端从不调用本方法。
+     */
+    public static void applyServerConfig(float voidStepPower, double awakenVoidStepDash) {
+        syncedVoidStepPower = (Float.isFinite(voidStepPower) && voidStepPower > 0.0F)
+            ? voidStepPower : Float.NaN;
+        syncedAwakenVoidStepDash = (Double.isFinite(awakenVoidStepDash) && awakenVoidStepDash >= 0.0)
+            ? awakenVoidStepDash : Double.NaN;
+    }
+
+    /** 断线/退出世界：清除服务端同步值，回到本地配置回退（由 ClientSessionEvents 调用）。 */
+    public static void resetServerConfig() {
+        syncedVoidStepPower = Float.NaN;
+        syncedAwakenVoidStepDash = Double.NaN;
+    }
+
+    private static float configuredVoidStepPower() {
+        float synced = syncedVoidStepPower;
+        return Float.isNaN(synced) ? ModConfig.VOID_STEP_POWER.get().floatValue() : synced;
+    }
+
+    private static double configuredAwakenDash() {
+        double synced = syncedAwakenVoidStepDash;
+        return Double.isNaN(synced) ? ModConfig.AWAKEN_VOID_STEP_DASH.get() : synced;
+    }
+
     /**
      * 计算空中跳跃的 Y 速度。
-     * 基础值 = 原版跳跃力（0.42 × 方块系数 + 跳跃提升加成）× {@code VOID_STEP_POWER}。
+     * 基础值 = 原版跳跃力（0.42 × 方块系数 + 跳跃提升加成）× {@code VOID_STEP_POWER}
+     * （客户端优先取服务端同步值，未同步时回退本地配置）。
      */
     public static float calculateJumpPower(LivingEntity entity) {
         float blockFactor = entity.level().getBlockState(
             BlockPos.containing(entity.getX(), entity.getBoundingBox().minY - 0.2, entity.getZ())
         ).getBlock().getJumpFactor();
         float vanillaPower = 0.42F * blockFactor + getJumpBoostPower(entity);
-        return vanillaPower * ModConfig.VOID_STEP_POWER.get().floatValue();
+        return vanillaPower * configuredVoidStepPower();
     }
 
     /**
@@ -61,7 +96,7 @@ public final class VoidStepMovement {
 
         if (dash) {
             float yRot = entity.getYRot() * Mth.DEG_TO_RAD;
-            double dashAmount = ModConfig.AWAKEN_VOID_STEP_DASH.get();
+            double dashAmount = configuredAwakenDash();
             // 御风冲刺随移速加成（跑得快冲得远，动量物理一致）
             if (entity instanceof Player p) {
                 var attr = p.getAttribute(Attributes.MOVEMENT_SPEED);

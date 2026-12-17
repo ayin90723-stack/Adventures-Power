@@ -268,9 +268,11 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
-// [审查修 v1.4.9.10] refmap 手工维护护栏：
-// 含 @Accessor/@Invoker 的 mixin 类必须在 refmap 中有条目（值可为空映射——Forge 补丁字段
-// 无 SRG 名，按字面名解析），否则构建期直接失败，而不是运行时 InvalidAccessorException。
+// [审查修 v1.4.9.10 / v1.4.9.11 成员级加固] refmap 手工维护护栏：
+// 含 @Accessor/@Invoker 的 mixin 类必须在 refmap 中有类条目，且类内键集合必须与注解目标名
+// 逐项一致（缺键=运行时查不到 refmap；多出的错位键=典型的手写拼写错误，如把字段目标
+// persistentData 写成 accessor 方法名）。值可为空映射——Forge 补丁字段无 SRG 名，按字面名解析。
+// 构建期直接失败，而不是运行时 InvalidAccessorException。
 def verifyMixinRefmap = tasks.register('verifyMixinRefmap') {
     def srcDir = file('src/main/java')
     def refmapFile = file('src/main/resources/mixins.adventure_power.refmap.json')
@@ -278,25 +280,63 @@ def verifyMixinRefmap = tasks.register('verifyMixinRefmap') {
     inputs.file(refmapFile)
     doLast {
         def rootPath = srcDir.absolutePath + File.separator
-        def accessorClasses = []
+        // 类内部名 -> 该类注解目标名的去重集合（同一目标可有 getter/setter 多个 accessor，如 dead/deathTime）
+        def accessorTargets = [:]
         srcDir.eachFileRecurse { f ->
             if (!f.name.endsWith('.java')) return
             def text = f.getText('UTF-8')
             // 只认行首注解，避免 javadoc 里的 {@code @Invoker} 等说明文字误命中
             def hasMixin = text =~ /(?m)^\s*@Mixin\b/
-            def hasAccessor = text =~ /(?m)^\s*@(?:Accessor|Invoker)\b/
-            if (hasMixin.find() && hasAccessor.find()) {
+            // 逐行解析 @Accessor/@Invoker("...") 的第一个引号串作为目标名（等价支持 value = "..."）。
+            // 只匹配单行注解（本仓 accessor/invoker 注解均为单行形式）。
+            def targets = []
+            text.readLines().each { line ->
+                def t = line.trim()
+                if (t.startsWith('@Accessor(') || t.startsWith('@Invoker(')) {
+                    def q1 = t.indexOf('"')
+                    def q2 = t.lastIndexOf('"')
+                    if (q1 >= 0 && q2 > q1) {
+                        def targetName = t.substring(q1 + 1, q2)
+                        if (!targets.contains(targetName)) targets << targetName
+                    }
+                }
+            }
+            if (hasMixin.find() && !targets.isEmpty()) {
                 def rel = f.absolutePath.substring(rootPath.length())
-                accessorClasses << rel.replace(File.separator, '/').replace('.java', '')
+                accessorTargets[rel.replace(File.separator, '/').replace('.java', '')] = targets
             }
         }
         def refmap = new groovy.json.JsonSlurper().parse(refmapFile, 'UTF-8')
         def mappings = refmap.mappings ?: [:]
-        def missing = accessorClasses.findAll { !mappings.containsKey(it) }
-        if (!missing.isEmpty()) {
-            throw new GradleException("verifyMixinRefmap: refmap 缺少 accessor/invoker 条目: ${missing}")
+        def missingClasses = []
+        def missingMembers = []
+        def extraMembers = []
+        accessorTargets.each { cls, targets ->
+            def entry = mappings[cls]
+            if (entry == null) {
+                missingClasses << cls
+                return
+            }
+            // 收集 refmap 该类条目键并与注解目标名双向比对（缺号/多余均报错）。
+            def keys = []
+            entry.each { k, v -> keys << k }
+            targets.each { t ->
+                if (!keys.contains(t)) missingMembers << "${cls}#${t}"
+            }
+            keys.each { k ->
+                if (!targets.contains(k)) extraMembers << "${cls}#${k}"
+            }
         }
-        logger.lifecycle("verifyMixinRefmap: ${accessorClasses.size()} 个 accessor/invoker mixin 均已登记")
+        def problems = []
+        if (!missingClasses.isEmpty()) problems << "缺少类条目: ${missingClasses}"
+        if (!missingMembers.isEmpty()) problems << "缺少成员条目: ${missingMembers}"
+        if (!extraMembers.isEmpty()) problems << "多余/错位成员条目: ${extraMembers}"
+        if (!problems.isEmpty()) {
+            throw new GradleException("verifyMixinRefmap: " + problems.join("; "))
+        }
+        def memberCount = 0
+        accessorTargets.each { c, ts -> memberCount += ts.size() }
+        logger.lifecycle("verifyMixinRefmap: ${accessorTargets.size()} 个 accessor/invoker mixin、${memberCount} 个成员目标均已登记且键名匹配")
     }
 }
 tasks.named('processResources') { dependsOn verifyMixinRefmap }

@@ -20,12 +20,15 @@ import java.lang.reflect.Field;
  * <ul>
  *   <li>探测验证：记录时用「异类对象槽值不同」验证 offset 8 确实是 klass 槽，
  *       验证失败（非标准 JVM 布局）则整体禁用，不做任何写入。</li>
- *   <li>布局检测（v1.4.0）：-XX:-UseCompressedClassPointers（非压缩类指针，klass
- *       槽为 8B）时禁用——旧实现 putInt 只写低 4B 会写坏对象头。检测 = 显式 VM
- *       参数扫描 + 未显式指定时按 HotSpot 默认（heap≤32G 开启压缩）假定。</li>
- *   <li>恢复写入（v1.4.0）：putInt 改为「读当前 8B、替换低 4B、putLong 写回」——
- *       压缩布局下 offset 12-15 是相邻字段，putInt 不受影响但 putLong 全量写回
- *       会回滚该字段；保留高 4B 现值则相邻字段零破坏，非压缩下也不会写坏高 4B。</li>
+ *   <li>布局检测（v1.4.9.11 审查修 HLT-11）：只支持 HotSpot 压缩类指针布局
+ *       （klass 槽为 offset 8 处的 4B narrow klass）。启用前用运行时对象布局探针确认：
+ *       单一 int 实例字段在压缩类指针布局下位于 offset 12（对象头 mark 8B + narrow klass 4B），
+ *       非压缩 8B klass 布局为 16、更紧的 compact header 布局也非 12；凡不是 12 或探针失败
+ *       即整体禁用，不做任何写入、不依赖 VM 参数文本扫描或默认假设。</li>
+ *   <li>恢复写入（v1.4.9.11 审查修 HLT-11）：确认压缩布局后直接用 {@code Unsafe.putInt}
+ *       只写 offset 8 的 4B narrow klass 槽——不读改写高 4B/相邻字段，不做高低位拼接；
+ *       非压缩布局在 record 探测阶段即被禁用（verified 不会为真），不存在把隐藏类高 32 位
+ *       与预期类低 32 位拼成混合 64 位指针写坏对象头的路径。</li>
  *   <li>恢复后二次验证：{@code getClass()} 回到预期类才算成功；失败立即禁用
  *       守卫（防重复写入损坏内存），并记录日志。</li>
  *   <li>恢复是最后手段：{@code TrueHealthMixin} 的 remove 拦截负责先保实体，
@@ -53,7 +56,7 @@ public final class ClassPointerGuard {
     /** 玩家类的全局唯一 Class 对象（同一 JVM 内所有玩家同类，客户端 ServerPlayer 亦然） */
     private static volatile Class<?> expectedClass;
 
-    /** 正常玩家对象的 klass 槽值（压缩类指针，int） */
+    /** 正常玩家对象的 narrow klass 槽值（压缩类指针布局下的 4B int） */
     private static volatile int klassValue;
 
     /** 探测已验证（offset 8 是 klass 槽且已记录槽值）才允许恢复 */
@@ -75,8 +78,8 @@ public final class ClassPointerGuard {
         synchronized (ClassPointerGuard.class) {
             if (expectedClass != null || disabled) return;
             if (!isCompressedClassPointerLayout()) {
-                LOGGER.warn("[ClassPointerGuard] 检测到非压缩类指针布局（-XX:-UseCompressedClassPointers），"
-                    + "klass 槽为 8B，类指针守卫禁用");
+                LOGGER.warn("[ClassPointerGuard] 未确认压缩类指针布局（klass 槽非 offset 8 的 4B 布局），"
+                    + "类指针守卫禁用");
                 disabled = true;
                 return;
             }
@@ -85,7 +88,7 @@ public final class ClassPointerGuard {
                 int klassInt = UNSAFE.getInt(player, KLASS_OFFSET);
                 // 验证：任意异类对象（world 必与 Player 异类）的同一槽值应不同
                 Object other = player.level();
-                if (other != null && other.getClass() != cls
+                if (klassInt != 0 && other != null && other.getClass() != cls
                     && UNSAFE.getInt(other, KLASS_OFFSET) != klassInt) {
                     expectedClass = cls;
                     klassValue = klassInt;
@@ -102,27 +105,31 @@ public final class ClassPointerGuard {
     }
 
     /**
-     * 类指针布局检测：显式 VM 参数优先；未显式指定时按 HotSpot 默认
-     * （heap ≤ 32G 时 UseCompressedClassPointers 默认开启，klass 槽 4B）。
-     * 边界（v1.4.9.10 注）：只有显式 -XX:-UseCompressedClassPointers 才是 8B
-     * klass 槽；-XX:-UseCompressedOops 与 >32G 堆在 JDK 17 下仍保持压缩类指针
-     * （-XX:+PrintFlagsFinal 实测 UseCompressedClassPointers 仍为 true，v1.4.0
-     * 注释"隐式关闭"的说法不成立）。若实际为非压缩而此处按压缩假定，restore
-     * 的"保留高 4B + 写低 4B"最坏结果是换回失败 + 永久禁用（写入后 getClass
-     * 验证拦截），不会写坏对象头（恢复值保留当前高 4B，无跨字段覆盖）。
+     * 对象布局探针目标：仅一个 int 实例字段，用于从字段偏移判断对象头布局。
      */
-    // 审查修 v1.4.9.10：纠正 -XX:-UseCompressedOops 隐式关闭压缩类指针的错误注释；检测逻辑不变
+    private static final class LayoutProbe {
+        @SuppressWarnings("unused")
+        int value;
+    }
+
+    /**
+     * 压缩类指针布局的运行时探针（v1.4.9.11 审查修 HLT-11）：只有 HotSpot 压缩类指针布局
+     * （对象头 = mark 8B + narrow klass 4B）下，单一 int 实例字段才位于 offset 12；非压缩
+     * 8B klass 布局下在 offset 16，更紧的 compact object header 布局下也非 12。探针失败或
+     * 偏移不符一律返回 false（保守禁用守卫，不写任何对象头）。
+     * <p>
+     * 不再依赖 VM 参数文本扫描（旧实现遇到首个匹配即返回，同时出现 +Use/-Use 时与 JVM
+     * 「后者生效」语义不符；ManagementFactory 异常时还默认按压缩布局放行）。
+     */
     private static boolean isCompressedClassPointerLayout() {
+        if (UNSAFE == null) return false;
         try {
-            for (String arg : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
-                if ("-XX:-UseCompressedClassPointers".equalsIgnoreCase(arg)) return false;
-                if ("-XX:+UseCompressedClassPointers".equalsIgnoreCase(arg)) return true;
-            }
+            long intFieldOffset = UNSAFE.objectFieldOffset(LayoutProbe.class.getDeclaredField("value"));
+            return intFieldOffset == 12L;
         } catch (Exception e) {
-            // 管理接口不可用（罕见），按默认压缩布局放行，restore 二次验证兜底
-            LOGGER.warn("[ClassPointerGuard] VM 参数读取失败，按默认压缩类指针布局继续", e);
+            LOGGER.warn("[ClassPointerGuard] 对象布局探针失败，无法确认压缩类指针布局，类指针守卫禁用", e);
+            return false;
         }
-        return true;
     }
 
     /** 实体类是否被替换（klass 指针被换到隐藏类）。未初始化/禁用时恒 false。 */
@@ -139,15 +146,13 @@ public final class ClassPointerGuard {
     public static boolean restore(Player player) {
         if (!verified || UNSAFE == null) return false;
         try {
-            // 保留当前高 4B（压缩布局下为相邻字段现值，非压缩下为指针高 4B），
-            // 只替换低 4B 为记录的 klass 槽值——避免 putLong 全量写回回滚相邻字段
-            long current = UNSAFE.getLong(player, KLASS_OFFSET);
-            UNSAFE.putLong(player, KLASS_OFFSET,
-                (current & 0xFFFFFFFF00000000L) | (klassValue & 0xFFFFFFFFL));
+            // 压缩类指针布局（verified 为真前已由布局探针确认）：klass 槽只是 offset 8 的 4B
+            // narrow klass。直接 putInt 只改这 4 字节，不触碰相邻字段，也不做高低位拼接。
+            UNSAFE.putInt(player, KLASS_OFFSET, klassValue);
             if (player.getClass() == expectedClass) {
                 return true;
             }
-            // 写入后验证失败：非压缩类指针等布局差异，停止尝试防止内存损坏
+            // 写入后验证失败：布局不符预期等异常，停止尝试防止反复写入
             verified = false;
             LOGGER.error("[ClassPointerGuard] klass 换回失败（class={}），类指针守卫已禁用——"
                 + "玩家仍受 setRemoved 拦截与 tick 状态自检保护，但读数可能停留在假死状态",

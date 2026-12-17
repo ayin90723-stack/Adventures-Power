@@ -1,12 +1,17 @@
 package com.ayin90723.adventure_power.effect;
 
 import com.ayin90723.adventure_power.AdventurePower;
+import com.ayin90723.adventure_power.capability.IAdventureProgress;
 import com.ayin90723.adventure_power.config.ModConfig;
+import com.ayin90723.adventure_power.mixin.EntityPersistentDataAccessor;
 import com.ayin90723.adventure_power.mixin.LivingEntityFieldsAccessor;
+import com.ayin90723.adventure_power.util.AbilityGate;
+import com.ayin90723.adventure_power.util.AbilityIds;
 import com.ayin90723.adventure_power.util.DebugLog;
 import com.ayin90723.adventure_power.util.ExecutionFinalizer;
 import com.ayin90723.adventure_power.util.HealthUtil;
 import com.ayin90723.adventure_power.util.PersistentDataKeys;
+import com.ayin90723.adventure_power.util.ProgressCache;
 import com.ayin90723.adventure_power.util.TrustedRead;
 import com.ayin90723.adventure_power.util.probe.BloodWriteEngine;
 import com.ayin90723.adventure_power.util.probe.PendingVerifyRegistry;
@@ -20,6 +25,7 @@ import net.minecraft.world.effect.MobEffectCategory;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
@@ -42,6 +48,12 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 禁疗之触效果 —— 禁止回血与复活（纯辅助）
  * 以 NBT 持久化标记为真实判断依据，MobEffect 仅作为视觉指示器
+ * <p>
+ * PVP 分层（healing_block_pvp_enabled=true）：死亡抗拒仍可救场，禁疗只禁治疗/回血、不禁
+ * 死亡抗拒——目标处于死亡抗拒无敌期时，各钳制层（Mixin HEAD/RETURN/tick TAIL 与
+ * ServerTickEnd）跳过写入并保留标记/易伤；救场成功后由
+ * {@link #resetTrackedLowPointAfterRescue(LivingEntity, float)} 把血量低点重置为恢复血量，
+ * 无敌结束后以该低点为新钳制起点。
  */
 public class HealingBlockEffect extends MobEffect {
    /** 测试日志：禁疗标记/钳制追踪（亚波伦测试用，调试完移除） */
@@ -113,14 +125,7 @@ public class HealingBlockEffect extends MobEffect {
       // ① NBT 标记优先 —— 正常实体持久化路径（服务器重启后仍可恢复）
       // 审查修 v1.4.9.10：直读 persistentData 字段，null 直接跳过——原 getPersistentData()
       // 会给从未使用的实体惰性 new CompoundTag（每次 setHealth/heal/tick 一次分配）。
-      CompoundTag data;
-      try {
-         data = ((com.ayin90723.adventure_power.mixin.EntityPersistentDataAccessor) entity)
-            .adventure_power$getPersistentDataRaw();
-      } catch (Throwable t) {
-         // accessor 未应用/环境异常时退回原路径（会惰性分配，但只在故障环境）
-         data = entity.getPersistentData();
-      }
+      CompoundTag data = getPersistentDataReadOnly(entity);
       if (data != null && data.contains(NBT_KEY)) {
          long endTime = data.getLong(NBT_KEY);
          if (gameTime > endTime) {
@@ -133,6 +138,58 @@ public class HealingBlockEffect extends MobEffect {
       //    （如启示录亚波伦 Apostle），NBT 标记写入即丢，仅能靠内存表判定
       TrackedEntry entry = TRACKED_HEALTH.get(entity.getUUID());
       return entry != null && gameTime <= entry.endTime;
+   }
+
+   /**
+    * 只读获取实体 {@code persistentData} 原始字段（v1.4.9.11 审查修 P2-20/DEF-05）：
+    * 字段为 null 时返回 null，<b>不触发</b> {@code getPersistentData()} 的惰性 {@code new CompoundTag()}；
+    * accessor 未应用/环境异常时回退原路径（仅故障环境会惰性分配）。
+    * <p>
+    * 写路径（put/remove）仍需惰性创建 tag，继续走 {@code getPersistentData()}；本方法只供只读判定。
+    */
+   private static CompoundTag getPersistentDataReadOnly(Entity entity) {
+      try {
+         return ((EntityPersistentDataAccessor) entity).adventure_power$getPersistentDataRaw();
+      } catch (Throwable t) {
+         return entity.getPersistentData();
+      }
+   }
+
+   /**
+    * 目标当前是否处于「死亡抗拒」无敌期（仅服务端玩家可能；其余实体恒 false）。
+    * <p>
+    * PVP 分层语义（docs/能力详解.md；v1.4.9.11 审查修 P2-18/DEF-01）：死亡抗拒仍可救场，
+    * 禁疗只禁治疗/回血，不禁死亡抗拒——无敌期内禁疗各钳制层一律不介入，避免把救场写回的
+    * 血量钳回致死低点。门禁与 {@code DeathDefyMixin} 一致：能力启用 + 无敌窗未过期。
+    * 进度读取经 {@link ProgressCache}（服务端空 resolve 时由其自行 reviveCaps 重读）。
+    */
+   public static boolean isDeathDefyInvulnerable(LivingEntity entity) {
+      if (!(entity instanceof Player player)) return false;
+      if (player.level().isClientSide()) return false;
+      IAdventureProgress progress = ProgressCache.get(player);
+      if (progress == null) return false;
+      if (!AbilityGate.isActive(progress, AbilityIds.DEATH_DEFY)) return false;
+      return progress.isDeathDefyInvulnerable(player.level().getGameTime());
+   }
+
+   /**
+    * 死亡抗拒救场成功后重置禁疗低点（v1.4.9.11 审查修 P2-18/DEF-01）：
+    * 救场前的致死伤害已把 {@link #TRACKED_HEALTH} 低点下探到 0，若不重置，无敌期结束后低点
+    * 仍停在 0，禁疗玩家一旦回血就会被钳回致死值。此处只把<b>未过期</b>条目的低点重置为恢复
+    * 后的血量；<b>不清理</b>禁疗标记与觉醒易伤（事件层/NBT/内存表均保留），无敌期结束后的
+    * 新一轮禁疗以恢复血量为钳制起点，后续正常降血再下移低点。
+    */
+   public static void resetTrackedLowPointAfterRescue(LivingEntity target, float restoredHealth) {
+      if (target == null || target.level().isClientSide()) return;
+      UUID id = target.getUUID();
+      TrackedEntry entry = TRACKED_HEALTH.get(id);
+      if (entry == null) return;
+      long gameTime = target.level().getGameTime();
+      if (gameTime > entry.endTime) return;
+      if (!(restoredHealth > 0.0F && Float.isFinite(restoredHealth))) return;
+      entry.health = restoredHealth;
+      DebugLog.healingBlock("[禁疗] 死亡抗拒救场：低点重置为恢复血量 {} endTime={} target={}",
+         restoredHealth, entry.endTime, target);
    }
 
    /** 向目标施加禁疗之触标记，持续时间单位：tick */
@@ -269,7 +326,8 @@ public class HealingBlockEffect extends MobEffect {
       if (endTime != null) {
          return endTime;
       }
-      CompoundTag data = entity.getPersistentData();
+      // 审查修 P2-20/DEF-05：只读检查直读原始字段，null 短路不分配（本方法每次 LivingHurtEvent 都会调用）
+      CompoundTag data = getPersistentDataReadOnly(entity);
       if (data != null && data.contains(VULN_NBT_KEY)) {
          return data.getLong(VULN_NBT_KEY);
       }
@@ -313,7 +371,8 @@ public class HealingBlockEffect extends MobEffect {
          if (!(event.getEntity() instanceof LivingEntity living)) return;
          if (living.level().isClientSide()) return;
          long gameTime = living.level().getGameTime();
-         CompoundTag data = living.getPersistentData();
+         // 审查修 P2-20/DEF-05：只读回填直读原始字段，未用过 persistentData 的新实体不惰性分配 tag
+         CompoundTag data = getPersistentDataReadOnly(living);
          if (data != null) {
             if (data.contains(NBT_KEY)) {
                long endTime = data.getLong(NBT_KEY);
@@ -386,31 +445,39 @@ public class HealingBlockEffect extends MobEffect {
                // 既逃过 ServerTickEnd 钳制（回血不被压回低点），又连续 2 周期不进 found →
                // TRACKED_HEALTH/VULN_END/MISSING 被清 → 禁疗"不许回血"承诺静默失效。
                // 与影杀影子进度清理（ShadowKillHelper.cleanupInvalidTargets）同款收束
-               if (entity instanceof LivingEntity living && !TrustedRead.isFactuallyDead(living)) {
-                  found.add(uuid);
-                  TrackedEntry entry = TRACKED_HEALTH.get(uuid);
-                  if (entry != null) {
-                     // v1.4.6：过期清理下沉本层——过期清理此前只挂 LivingTickEvent，不触发该
-                     // 事件的实体（覆写 tick 不调 super 型）标记过期后仍被本层持续钳制（过度
-                     // 执行，违背"到期即失效"语义）；与 onLivingTick 同款清理（内存表双源，
-                     // NBT 侧读取处自带 endTime 防御）
-                     if (level.getGameTime() > entry.endTime) {
-                        TRACKED_HEALTH.remove(uuid);
-                        VULN_END.remove(uuid);
-                        continue;
+               if (entity instanceof LivingEntity living) {
+                  // 审查修 P2-18/DEF-01：死亡抗拒无敌期禁疗不介入——救场写回的血量不得被本层
+                  // 钳回致死低点；无敌期内目标一律记为 found（不触发 2 tick 未 found 清理），
+                  // 低点与易伤标记保留；无敌结束后的钳制以救场重置后的恢复血量为新低点。
+                  boolean deathDefyInvulnerable = isDeathDefyInvulnerable(living);
+                  if (deathDefyInvulnerable || !TrustedRead.isFactuallyDead(living)) {
+                     found.add(uuid);
+                     TrackedEntry entry = TRACKED_HEALTH.get(uuid);
+                     if (entry != null) {
+                        // v1.4.6：过期清理下沉本层——过期清理此前只挂 LivingTickEvent，不触发该
+                        // 事件的实体（覆写 tick 不调 super 型）标记过期后仍被本层持续钳制（过度
+                        // 执行，违背"到期即失效"语义）；与 onLivingTick 同款清理（内存表双源，
+                        // NBT 侧读取处自带 endTime 防御）
+                        if (level.getGameTime() > entry.endTime) {
+                           TRACKED_HEALTH.remove(uuid);
+                           VULN_END.remove(uuid);
+                           continue;
+                        }
+                        if (!deathDefyInvulnerable) {
+                           // 架空参照读数：自定义血条实体（亚波伦）原版槽被架空，
+                           // getHealthDirect 读到不动值会导致回血检测永远 false，钳制失效
+                           float current = HealthUtil.getEffectiveHealth(living);
+                           if (current > entry.health) {
+                              DebugLog.healingBlock("[禁疗] 终极钳制(ServerTickEnd): {} > {} → 直写 {}",
+                                 current, entry.health, entry.health);
+                              // 钳制写入：直写真血 + 走完整 setHealth 链（触发覆写 Boss
+                              // 自己的字段写入与客户端网络同步，血条稳定在低点）
+                              clampBack(living, entry.health);
+                              current = entry.health;
+                           }
+                           entry.health = Math.min(current, entry.health);
+                        }
                      }
-                     // 架空参照读数：自定义血条实体（亚波伦）原版槽被架空，
-                     // getHealthDirect 读到不动值会导致回血检测永远 false，钳制失效
-                     float current = HealthUtil.getEffectiveHealth(living);
-                     if (current > entry.health) {
-                        DebugLog.healingBlock("[禁疗] 终极钳制(ServerTickEnd): {} > {} → 直写 {}",
-                           current, entry.health, entry.health);
-                        // 钳制写入：直写真血 + 走完整 setHealth 链（触发覆写 Boss
-                        // 自己的字段写入与客户端网络同步，血条稳定在低点）
-                        clampBack(living, entry.health);
-                        current = entry.health;
-                     }
-                     entry.health = Math.min(current, entry.health);
                   }
                }
             }

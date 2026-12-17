@@ -1,7 +1,6 @@
 package com.ayin90723.adventure_power.util.probe;
 
 import com.ayin90723.adventure_power.AdventurePower;
-import com.ayin90723.adventure_power.util.DebugLog;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraftforge.event.TickEvent.Phase;
 import net.minecraftforge.event.TickEvent.ServerTickEvent;
@@ -32,6 +31,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 @Mod.EventBusSubscriber(modid = AdventurePower.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class PendingVerifyRegistry {
+
+    /** 审查修 v1.4.9.11（P3 ENG-08）：直接 SLF4J 输出——tick END 回调无 ENGINE_CALLER 上下文，
+     *  DebugLog.probe 的调用方门禁恒静默，不能用于异常记录。 */
+    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
 
     private PendingVerifyRegistry() {
     }
@@ -126,7 +129,10 @@ public final class PendingVerifyRegistry {
                 // 恒 PENDING）——通知 onCancel 让任务收尾
                 try {
                     e.task.onCancel();
-                } catch (Exception ignored) {
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError vme) throw vme;
+                    LOGGER.warn("[pending] onCancel 回调异常（task={}, kind={}，弱引用目标已 GC/卸载，状态清理可能不完整）",
+                        e.task.getClass().getName(), e.kind, t);
                 }
                 continue;
             }
@@ -136,26 +142,45 @@ public final class PendingVerifyRegistry {
             }
             PENDING.remove(e);
             // 已移除实体：处决成功路径当 tick 抹除 / 轮询等待期间目标死亡——通知 onDead 后视为完成
-            if (target.isRemoved() || !target.isAlive()) {
+            // 审查修 v1.4.9.11 二次审验 audit-3 P2-25 残余：isRemoved/isAlive 是模组可覆写方法，
+            // 调用异常（非 VME）不能逃出 tick 驱动中断后续任务收尾——保守按已死路由 onDead。
+            boolean dead;
+            try {
+                dead = target.isRemoved() || !target.isAlive();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) throw vme;
+                LOGGER.warn("[pending] 到期存活判据异常（保守按已死走 onDead，task={}, kind={}, target={}）",
+                    e.task.getClass().getName(), e.kind, target, t);
+                dead = true;
+            }
+            if (dead) {
                 try {
                     e.task.onDead(target);
-                } catch (Exception ignored) {
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError vme) throw vme;
+                    LOGGER.warn("[pending] onDead 回调异常（task={}, kind={}, target={}，状态清理可能不完整）",
+                        e.task.getClass().getName(), e.kind, target, t);
                 }
                 continue;
             }
             boolean pass;
             try {
                 pass = e.task.onVerify(target);
-            } catch (Exception ex) {
-                DebugLog.probe("[pending] 挂起任务异常（按失败处理）: {}", ex.toString());
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) throw vme;
+                LOGGER.warn("[pending] onVerify 回调异常（按失败处理，task={}, kind={}, target={}）",
+                    e.task.getClass().getName(), e.kind, target, t);
                 pass = false;
             }
             if (!pass) {
                 try {
                     e.task.onFail(target);
-                } catch (Exception ex) {
-                    // 审查修 v1.4.9.10：onFail 负责清 OPENING/还原候选，异常不能静默
-                    DebugLog.probe("[pending] onFail 异常（状态清理可能不完整）: {}", ex.toString());
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError vme) throw vme;
+                    // 审查修 v1.4.9.10/v1.4.9.11：onFail 负责清 OPENING/还原候选，异常不能静默；
+                    // 直接 SLF4J（不经 DebugLog 的 ENGINE_CALLER 门禁）
+                    LOGGER.warn("[pending] onFail 回调异常（状态清理可能不完整，task={}, kind={}, target={}）",
+                        e.task.getClass().getName(), e.kind, target, t);
                 }
             }
         }

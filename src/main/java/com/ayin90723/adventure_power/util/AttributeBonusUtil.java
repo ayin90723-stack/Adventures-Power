@@ -68,6 +68,13 @@ public final class AttributeBonusUtil {
         java.util.Collections.newSetFromMap(
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>()));
 
+    /** 审查修 P2-37（HND-09）：activeBonus≤EPS「跳过迁移」WARN 每个 AttributeInstance 只告警一次
+     *  （弱 key）。原实现每次调用都 WARN——合法配置（如 fortune_favor_luck_scale=0）叠加外部
+     *  base 修改时每 tick 刷屏（20 条/秒/玩家/属性）。base==默认时不入集合，后续真出现偏差仍可告警一次。 */
+    private static final java.util.Set<AttributeInstance> SKIP_WARNED =
+        java.util.Collections.newSetFromMap(
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>()));
+
     /**
      * 旧版（v1.4.3 及之前）base 加成残留迁移。
      * <p>
@@ -87,9 +94,9 @@ public final class AttributeBonusUtil {
             // probe 通道要求 ENGINE_CALLER 上下文，本方法的全部调用方都在引擎外，恒静默
             double base = inst.getBaseValue();
             double def = inst.getAttribute().getDefaultValue();
-            if (Math.abs(base - def) > EPSILON) {
+            if (Math.abs(base - def) > EPSILON && SKIP_WARNED.add(inst)) {
                 LOGGER.warn("[属性迁移] {} activeBonus={}（≤0，迁移跳过）但 base={} ≠ 默认={}，"
-                        + "可能存在旧版 base 残留，请人工排查",
+                        + "可能存在旧版 base 残留或外部模组修改；请人工排查（每属性实例仅告警一次）",
                     inst.getAttribute().getDescriptionId(), activeBonus, base, def);
             }
             return;

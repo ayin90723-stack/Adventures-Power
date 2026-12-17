@@ -13,6 +13,7 @@ import com.ayin90723.adventure_power.util.probe.gate.GateOracle;
 import com.ayin90723.adventure_power.util.DebugLog;
 import com.ayin90723.adventure_power.util.HealthUtil;
 import com.ayin90723.adventure_power.config.ModConfig;
+import com.ayin90723.adventure_power.mixin.LivingEntityFieldsAccessor;
 import com.ayin90723.adventure_power.util.PersistentDataKeys;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
@@ -67,25 +68,17 @@ public class ShadowKillHelper {
     private static final Set<UUID> KILLING = ConcurrentHashMap.newKeySet();
 
     /**
-     * 同 tick 去重：防止原版 post + Layer 0 postHurtEvent 导致影杀调两次（双倍削减）。
-     * 按 (attacker, target) 复合 key——多人同 tick 攻击同一目标时，
-     * 不同攻击者的影子血量削减互不跳过，只防同一攻击者的重复结算。
+     * 同 tick 去重：防止穿透三连同一 source 双 post 导致影杀调两次（双倍削减）。
+     * 审查修 v1.4.9.11（CMB-03/DIF-07）：与 CombatAbilityHandler 三参键同款，key 为
+     * (attacker:target:identityHashCode(source))——同一 DamageSource 的重复 post 只结算一次，
+     * 同 tick 不同 DamageSource 实例的真实多段命中（多箭/多段）各自结算，不再被二元键吞掉；
+     * 多人同 tick 攻击同一目标时不同攻击者互不跳过。
      */
     private static final Set<String> SHADOW_KILL_TICKED = ConcurrentHashMap.newKeySet();
 
-    /** target 有效性检测宽限：跨维度传送时短暂不在任何维度，避免误清。
-     *  复合 key = attacker:target（v1.3.6）：多人同打一目标时各攻击者独立计数——
-     *  共享计数会被同周期多个攻击者各自 +1 叠加，1 个周期被当成 2 个周期误清影子血量 */
-    private static final Map<String, Integer> MISSING_TARGET_TICKS = new ConcurrentHashMap<>();
-
-    /** MISSING 计数复合 key：attacker:target（String 版，target 直接取 shadowData 的 uuidKey，免解析） */
-    private static String missingKey(UUID attackerId, String targetUuidStr) {
-        return attackerId + ":" + targetUuidStr;
-    }
-
-    private static String missingKey(UUID attackerId, UUID targetId) {
-        return attackerId + ":" + targetId;
-    }
+    // 审查修 v1.4.9.11（CMB-11）：原 MISSING_TARGET_TICKS 宽限计数自 C6 改为“查不到不清理”
+    // 后已无写入路径（只删不增的死状态），连同 missingKey 与各处清理调用一并删除；
+    // 目标有效性清理只认容器事实死亡（见 cleanupInvalidTargets），未加载目标由 NBT 硬过期兜底。
 
     /**
      * 每攻击者对每目标的影子血量 BossBar：attacker UUID -> target UUID -> bar。
@@ -108,14 +101,17 @@ public class ShadowKillHelper {
      */
     public static void handleShadowKill(LivingHurtEvent event, LivingEntity target, Player attacker, IAdventureProgress progress) {
         if (target instanceof Player) return;  // PVP 无效
-        if (!target.isAlive()) return;
+        // 审查修 v1.4.9.11（CMB-06）：不用可覆写/谎报的 isAlive()；只跳过已由容器/字段事实
+        // 进入死亡流程的目标（isRemoved/dead/deathTime>0），0 血未死/假死型仍可累积影子进度
+        if (isDeathProcessStarted(target)) return;
 
         // 跳过内部穿透伤害，防重入
         if (DamageUtil.isInternalSource(event.getSource())) return;
         if (KILLING.contains(target.getUUID())) return;
-        // 同 tick 去重：原版 LivingHurtEvent + Layer 0 postHurtEvent 可能同 tick 触发两次
-        // （复合 key：同 attacker 同 target 才去重，不影响多人各削各的）
-        if (!SHADOW_KILL_TICKED.add(attacker.getUUID() + ":" + target.getUUID())) return;
+        // 同 tick 去重（审查修 v1.4.9.11 CMB-03）：key 含 DamageSource 身份（与 CombatAbilityHandler
+        // 三参键同款）——同一 source 的双 post 只削一次；同 tick 不同 source 的真实第二发照常结算
+        int srcId = event.getSource() == null ? 0 : System.identityHashCode(event.getSource());
+        if (!SHADOW_KILL_TICKED.add(attacker.getUUID() + ":" + target.getUUID() + ":" + srcId)) return;
 
         Ability raw = AbilityRegistry.get(AbilityIds.SHADOW_KILL);
         if (!(raw instanceof ShadowKillAbility ability)) return;
@@ -182,7 +178,6 @@ public class ShadowKillHelper {
         if (shadowHP <= 0.0F) {
             DebugLog.shadowKill("[影杀] 影子归零 → 饱和式秒杀 target={} attacker={}", target, attacker);
             shadowData.remove(targetKey);
-            MISSING_TARGET_TICKS.remove(missingKey(attacker.getUUID(), target.getUUID()));
             if (shadowData.isEmpty()) {
                 playerData.remove(NBT_SP_DATA);
             } else {
@@ -344,18 +339,22 @@ public class ShadowKillHelper {
         }
         for (String uuidKey : expired) {
             shadowData.remove(uuidKey);
-            MISSING_TARGET_TICKS.remove(missingKey(attackerId, uuidKey));
-            removeShadowHPBossBarByUUID(uuidKey);
+            removeShadowHPBossBarByUUID(attackerId, uuidKey);
         }
     }
 
-    private static void removeShadowHPBossBarByUUID(String uuidStr) {
+    /** 按攻击者精准移除某目标的 BossBar（审查修 v1.4.9.11 CMB-10）：只清 attackerId 自己的
+     *  内层条目，多人同打一目标时不误删其他攻击者仍在使用的 bar；target 死亡/斩杀的
+     *  全量清理仍走 {@link #removeShadowHPBossBar}。 */
+    private static void removeShadowHPBossBarByUUID(UUID attackerId, String uuidStr) {
         try {
-            UUID uuid = UUID.fromString(uuidStr);
-            // 过期清理：遍历所有攻击者，移除他们对该 target 的 BossBar
-            for (Map<UUID, ServerBossEvent> inner : SHADOW_HP_BARS.values()) {
-                ServerBossEvent bar = inner.remove(uuid);
-                if (bar != null) bar.removeAllPlayers();
+            UUID targetId = UUID.fromString(uuidStr);
+            Map<UUID, ServerBossEvent> inner = SHADOW_HP_BARS.get(attackerId);
+            if (inner == null) return;
+            ServerBossEvent bar = inner.remove(targetId);
+            if (bar != null) bar.removeAllPlayers();
+            if (inner.isEmpty()) {
+                SHADOW_HP_BARS.remove(attackerId, inner);
             }
         } catch (IllegalArgumentException ignored) {}
     }
@@ -375,7 +374,9 @@ public class ShadowKillHelper {
         // 时一切非玩家生物进 AOE（Player 排除不随配置放开——处决链语义）
         boolean monstersOnly = ModConfig.AWAKEN_SHADOW_KILL_AOE_MONSTERS_ONLY.get();
         java.util.List<LivingEntity> nearby = killed.level().getEntitiesOfClass(LivingEntity.class, aabb,
-            e -> e != attacker && e != killed && e.isAlive()
+            // 审查修 v1.4.9.11（CMB-06 同源）：目标集判据同样不用可覆写 isAlive()，
+            // 改用容器/字段事实；0 血未死/假死型（尚未进入死亡流程）仍可被 AOE 削减/处决
+            e -> e != attacker && e != killed && !isDeathProcessStarted(e)
                 && !(e instanceof Player)
                 // 审查修 P2：AOE 次级目标必须过友好火力保护——主目标链
                 // （CombatAbilityHandler.onLivingHurt:146）有该门禁，AOE 却漏接，
@@ -423,7 +424,6 @@ public class ShadowKillHelper {
             // 影子血量归零 → 触发斩杀
             if (newShadow <= 0.0F) {
                 shadowData.remove(targetKey);
-                MISSING_TARGET_TICKS.remove(missingKey(attacker.getUUID(), target.getUUID()));
                 removeShadowHPBossBar(target);
                 // 审查修 P2（击杀归属）：直杀路径在 executeShadowKill 前显式补归属
                 //（见 handleShadowKill），AOE 链漏了——executeShadowKill 走
@@ -457,6 +457,26 @@ public class ShadowKillHelper {
 
     // ==================== 执行斩杀 ====================
 
+    /** 死亡流程是否已由容器/字段事实启动（不读可覆写的 isAlive）：
+     *  已移除、dead 字段已置位、或 deathTime>0（死亡动画推进中）。 */
+    private static boolean isDeathProcessStarted(LivingEntity target) {
+        if (target.isRemoved()) return true;
+        LivingEntityFieldsAccessor fields = (LivingEntityFieldsAccessor) target;
+        return fields.adventure_power$isDead() || fields.adventure_power$getDeathTime() > 0;
+    }
+
+    /**
+     * 审查修 v1.4.9.11（CMB-06）：executeShadowKill 之后是否仍需饱和处决链——未移除，且不是
+     * "dead 已置位且血量<=0"的正常死亡窗口（原版 tickDeath 会接管移除，不再重复善后）。
+     * 0 血未死（dead=false）、假死型（isAlive 谎报 false）以及 dead=true 但血量仍>0 的
+     * 活死人/未推进尸体均返回 true，进入 saturationKill 走引擎归零/GateOracle/处决善后。
+     */
+    private static boolean needsSaturationKill(LivingEntity target) {
+        if (target.isRemoved()) return false;
+        LivingEntityFieldsAccessor fields = (LivingEntityFieldsAccessor) target;
+        return !(fields.adventure_power$isDead() && target.getHealth() <= 0.0F);
+    }
+
     /**
      * 执行影杀斩杀：清无敌帧 → hurt(内部 shadow_kill 伤害源) → saturationKill 兜底。
      * <p>
@@ -478,7 +498,7 @@ public class ShadowKillHelper {
         } finally {
             KILLING.remove(target.getUUID());
         }
-        if (target.isAlive()) {
+        if (needsSaturationKill(target)) {
             saturationKill(target, killSource);
         }
     }
@@ -498,8 +518,7 @@ public class ShadowKillHelper {
             CompoundTag playerData = onlinePlayer.getPersistentData();
             CompoundTag shadowData = playerData.getCompound(NBT_SP_DATA);
             if (shadowData.contains(targetKey)) {
-                // 目标已死：清除该攻击者对应的 MISSING 计数（复合 key 按攻击者独立）
-                MISSING_TARGET_TICKS.remove(missingKey(onlinePlayer.getUUID(), targetKey));
+                // 目标已死：清除该攻击者对应的影子条目
                 shadowData.remove(targetKey);
                 if (shadowData.isEmpty()) {
                     playerData.remove(NBT_SP_DATA);
@@ -571,8 +590,7 @@ public class ShadowKillHelper {
                     if (entity instanceof LivingEntity living
                         && com.ayin90723.adventure_power.util.TrustedRead.isFactuallyDead(living)) {
                         shadowData.remove(uuidKey);
-                        MISSING_TARGET_TICKS.remove(missingKey(attackerId, uuid));
-                        removeShadowHPBossBarByUUID(uuidKey);
+                        removeShadowHPBossBarByUUID(attackerId, uuidKey);
                     }
                 } catch (IllegalArgumentException ignored) {}
             }
@@ -594,12 +612,6 @@ public class ShadowKillHelper {
                 bar.removeAllPlayers();
             }
         }
-        // 清理该玩家影子数据对应的 MISSING 计数：其目标离线期间不会被访问，
-        // 计数保留只会拖到下轮全局清理才自愈（轻微内存残留）
-        CompoundTag shadowData = event.getEntity().getPersistentData().getCompound(NBT_SP_DATA);
-        for (String uuidKey : shadowData.getAllKeys()) {
-            MISSING_TARGET_TICKS.remove(missingKey(event.getEntity().getUUID(), uuidKey));
-        }
     }
 
     /**
@@ -616,9 +628,5 @@ public class ShadowKillHelper {
                 bar.removeAllPlayers();
             }
         }
-        // v1.4.9.5：顺手清理该攻击者的 MISSING 计数残留（原只清 BossBar——计数残留要拖到
-        // 登出或下轮全局清理才自愈；key 前缀 = attackerId.toString()）
-        String prefix = attackerId + ":";
-        MISSING_TARGET_TICKS.keySet().removeIf(k -> k.startsWith(prefix));
     }
 }
